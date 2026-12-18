@@ -59,3 +59,8 @@ cbindgen = "0.29"
 debug = false
 strip = "debuginfo"
 incremental = false
+# One unit, so the output cannot depend on the order parallel units finish
+# in. With several, rustc's thin-local LTO keeps the first-finished copy of
+# the MSVC `rust_panic` type descriptor, which moved it in the DLL on a
+# host that ran a different number of jobs.
+codegen-units = 1
