@@ -31,7 +31,7 @@ void main() {
     await EpicTestChain.mineBlocks(miner, 5);
 
     const EpicWalletBackend backend = EpicNativeBackend();
-    final bobAddress = (await bob.getAddress()).epicboxAddress;
+    final bobAddress = (await bob.getAddress()).addressOn(EpicboxServer());
     expect(
       isValidAddress(backend, bobAddress, EpicNetwork.automatedTesting),
       isTrue,
@@ -42,7 +42,7 @@ void main() {
     );
 
     final amount = parseEpic('1.5');
-    final result = await payBySlatepack(
+    final result = await payBySlate(
       sender: alice,
       recipient: bob,
       amount: amount,

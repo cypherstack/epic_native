@@ -1,7 +1,7 @@
+import 'package:epic_native_example/main.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:epic_native_example/main.dart';
 
 String _textOf(WidgetTester tester, Key key) =>
     tester.widget<SelectableText>(find.byKey(key)).data ?? '';
@@ -17,7 +17,7 @@ void main() {
     while (!_textOf(
       tester,
       const ValueKey('address'),
-    ).startsWith('epicbox://x')) {
+    ).endsWith('@epicbox.epiccash.com')) {
       expect(
         DateTime.now().isBefore(deadline),
         isTrue,

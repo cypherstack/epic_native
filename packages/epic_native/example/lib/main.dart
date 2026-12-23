@@ -1,5 +1,5 @@
-import 'package:flutter/material.dart';
 import 'package:epic_native/epic_native.dart';
+import 'package:flutter/material.dart';
 
 import 'src/wallet_paths.dart';
 
@@ -72,7 +72,7 @@ class _WalletPageState extends State<WalletPage> {
       if (!mounted) return;
       setState(() {
         _mnemonic = '${words.take(3).join(' ')} ... (${words.length} words)';
-        _address = address.epicboxAddress;
+        _address = address.addressOn(EpicboxServer());
       });
     } catch (e) {
       if (mounted) setState(() => _error = 'Start failed: $e');

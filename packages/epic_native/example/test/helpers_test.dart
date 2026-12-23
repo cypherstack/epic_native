@@ -1,7 +1,7 @@
 import 'dart:io';
 
-import 'package:flutter_test/flutter_test.dart';
 import 'package:epic_native_example/src/wallet_paths.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
@@ -25,9 +25,7 @@ void main() {
 
     setUp(() {
       previous = PathProviderPlatform.instance;
-      tmp = Directory.systemTemp.createTempSync(
-        'epic_example_test',
-      );
+      tmp = Directory.systemTemp.createTempSync('epic_example_test');
       PathProviderPlatform.instance = _FakePathProvider(tmp.path);
     });
 
