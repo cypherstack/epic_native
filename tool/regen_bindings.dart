@@ -3,33 +3,43 @@
 //   dart run tool/regen_bindings.dart          # regenerate
 //   dart run tool/regen_bindings.dart --check  # fail if anything would change
 //
-// Steps: cargo build -p grin-ffi (build.rs runs cbindgen and refreshes
-// packages/grin_native/rust/include/grin_ffi.h), then ffigen in
-// packages/grin_native, then dart format on the generated file. --check runs the
+// Steps: cargo build -p epic-ffi (build.rs runs cbindgen and refreshes
+// packages/epic_native/rust/include/epic_ffi.h), then ffigen in
+// packages/epic_native, then dart format on the generated file. --check runs the
 // same and fails when git reports a diff in either generated file.
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
-const _header = 'packages/grin_native/rust/include/grin_ffi.h';
-const _bindings = 'packages/grin_native/lib/src/ffi/bindings.g.dart';
+const _header = 'packages/epic_native/rust/include/epic_ffi.h';
+const _bindings =
+    'packages/epic_native/lib/src/ffi/bindings.g.dart';
 
 Future<void> main(List<String> args) async {
   final check = args.contains('--check');
   final root = _repoRoot();
-  final rust = p.join(root, 'packages', 'grin_native', 'rust');
-  final grinNative = p.join(root, 'packages', 'grin_native');
+  final rust = p.join(root, 'packages', 'epic_native', 'rust');
+  final epicNative = p.join(
+    root,
+    'packages',
+    'epic_native',
+  );
 
   // build.rs only refreshes the committed header when asked, so a plain
   // cargo build never rewrites a checkout; tests/header_test.rs compares
   // the committed file with the freshly generated one.
   await _run(
     'cargo',
-    ['build', '-p', 'grin-ffi', '--locked'],
+    ['build', '-p', 'epic-ffi', '--locked'],
     rust,
-    environment: {'GRIN_FFI_WRITE_HEADER': '1'},
+    environment: {'EPIC_FFI_WRITE_HEADER': '1'},
   );
-  await _run('dart', ['run', 'ffigen', '--config', 'ffigen.yaml'], grinNative);
+  await _run('dart', [
+    'run',
+    'ffigen',
+    '--config',
+    'ffigen.yaml',
+  ], epicNative);
   await _run('dart', ['format', p.join(root, _bindings)], root);
 
   if (check) {
@@ -52,10 +62,11 @@ Future<void> main(List<String> args) async {
 String _repoRoot() {
   var dir = Directory.current;
   while (!File(p.join(dir.path, 'pubspec.yaml')).existsSync() ||
-      !Directory(p.join(dir.path, 'packages', 'grin')).existsSync()) {
+      !Directory(p.join(dir.path, 'packages', 'epic'))
+          .existsSync()) {
     final parent = dir.parent;
     if (parent.path == dir.path) {
-      stderr.writeln('run from inside the grin repository');
+      stderr.writeln('run from inside the epic repository');
       exit(2);
     }
     dir = parent;

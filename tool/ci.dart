@@ -8,30 +8,31 @@
 //   dart tool/ci.dart --dnix-symbols <file or directory> ...
 //
 // Stages, in order:
-//   rust-dups        cargo tree -d shows no duplicated grin or secp crates
+//   rust-dups        cargo tree -d shows no duplicated epic or secp crates beyond
+//                    the two secp256k1 versions epic-wallet's swap code needs
 //   rust-fmt         cargo fmt --check
 //   rust-clippy      clippy with and without test-utils, -D warnings
 //   rust-test        cargo test --features test-utils (includes the C11/C++11
 //                    header test and the end-to-end chain tests)
-//   rust-release     host release build; nm: 37 grin_ symbols, 0 grin_test_
+//   rust-release     host release build; nm: 32 epic_ symbols, 0 epic_test_
 //   android          release builds for aarch64, armv7 and x86_64 Android with
 //                    NDK 28.2 through cargo-ndk; nm on each
 //   bindings         tool/regen_bindings.dart --check (header and ffigen output
 //                    are up to date)
-//   dart-analyze     dart analyze --fatal-infos in packages/grin and in
-//                    lib, test, hook and tool of packages/grin_native
+//   dart-analyze     dart analyze --fatal-infos in packages/epic and in
+//                    lib, test, hook and tool of packages/epic_native
 //   dart-format      dart format --set-exit-if-changed on the Dart sources
-//   dart-test        dart test in packages/grin (pure Dart) and
-//                    packages/grin_native (test_utils on)
-//   web-smoke        packages/grin/lib imports no dart:ffi, dart:io or
-//                    dart:isolate and no package but grin; then dart compile
-//                    js of packages/grin/tool/web_smoke.dart (which fails on
+//   dart-test        dart test in packages/epic (pure Dart) and
+//                    packages/epic_native (test_utils on)
+//   web-smoke        packages/epic/lib imports no dart:ffi, dart:io or
+//                    dart:isolate and no package but epic; then dart compile
+//                    js of packages/epic/tool/web_smoke.dart (which fails on
 //                    dart:ffi), run with node when it is installed
-//   consumer         analyze and test packages/grin_native/test_consumer,
-//                    which depends on grin_native alone and sends and
-//                    receives on the test chain through GrinWalletApi
-//   flutter-analyze  flutter analyze in packages/grin_native/example
-//   flutter-test     flutter test in packages/grin_native/example
+//   consumer         analyze and test packages/epic_native/test_consumer,
+//                    which depends on epic_native alone and sends and
+//                    receives on the test chain through EpicWalletApi
+//   flutter-analyze  flutter analyze in packages/epic_native/example
+//   flutter-test     flutter test in packages/epic_native/example
 //   flutter-build    flutter build linux and apk (arm64) of the example
 //
 // The nm gate reads the dynamic symbol table (llvm-nm -D) for ELF files,
@@ -41,7 +42,7 @@ import 'dart:io';
 
 const _ndkVersion = '28.2.13676358';
 const _ndkHome = '/home/user/Android/Sdk/ndk/$_ndkVersion';
-const _standardSymbolCount = 37;
+const _standardSymbolCount = 32;
 
 const _androidTargets = {
   'aarch64-linux-android': 'arm64-v8a',
@@ -50,11 +51,12 @@ const _androidTargets = {
 };
 
 late final String root;
-String get rust => '$root/packages/grin_native/rust';
-String get grin => '$root/packages/grin';
-String get grinNative => '$root/packages/grin_native';
-String get example => '$root/packages/grin_native/example';
-String get consumerPackage => '$root/packages/grin_native/test_consumer';
+String get rust => '$root/packages/epic_native/rust';
+String get epic => '$root/packages/epic';
+String get epicNative => '$root/packages/epic_native';
+String get example => '$root/packages/epic_native/example';
+String get consumerPackage =>
+    '$root/packages/epic_native/test_consumer';
 
 final List<String> _failures = [];
 final List<String> _passed = [];
@@ -130,6 +132,18 @@ Future<void> main(List<String> args) async {
 
 // ---------------------------------------------------------------- stages
 
+// epic_wallet_libwallet's atomic swap code links Bitcoin's secp256k1 twice:
+// 0.19 through epic-bch and 0.20 through epic-web3. Neither is the curve
+// library the wallet signs EPIC transactions with (epic_secp256k1zkp), and
+// flutter_libepic links the same two. Anything else that is duplicated and
+// matches still fails the stage.
+const _knownDuplicates = {
+  'secp256k1 v0.19.0',
+  'secp256k1 v0.20.3',
+  'secp256k1-sys v0.3.0',
+  'secp256k1-sys v0.4.2',
+};
+
 Future<void> rustDups() async {
   final out = await _capture('cargo', [
     'tree',
@@ -140,22 +154,26 @@ Future<void> rustDups() async {
   final roots = out
       .split('\n')
       .where((l) => RegExp(r'^[A-Za-z0-9_-]+ v').hasMatch(l))
-      .where((l) => RegExp('grin|secp', caseSensitive: false).hasMatch(l))
-      .toList();
+      .where((l) => RegExp('epic|secp', caseSensitive: false).hasMatch(l))
+      .map((l) => l.split(' ').take(2).join(' '))
+      .toSet()
+      .difference(_knownDuplicates);
   if (roots.isNotEmpty) {
     throw _GateFailure('duplicated crates: ${roots.join(', ')}');
   }
-  stdout.writeln('no duplicated grin or secp crates');
+  stdout.writeln(
+    'no duplicated epic or secp crates but the known secp256k1 pair',
+  );
 }
 
 Future<void> rustFmt() =>
-    _run('cargo', ['fmt', '-p', 'grin-ffi', '--', '--check'], rust);
+    _run('cargo', ['fmt', '-p', 'epic-ffi', '--', '--check'], rust);
 
 Future<void> rustClippy() async {
   await _run('cargo', [
     'clippy',
     '-p',
-    'grin-ffi',
+    'epic-ffi',
     '--all-targets',
     '--features',
     'test-utils',
@@ -166,7 +184,7 @@ Future<void> rustClippy() async {
   await _run('cargo', [
     'clippy',
     '-p',
-    'grin-ffi',
+    'epic-ffi',
     '--',
     '-D',
     'warnings',
@@ -176,7 +194,7 @@ Future<void> rustClippy() async {
 Future<void> rustTest() => _run('cargo', [
   'test',
   '-p',
-  'grin-ffi',
+  'epic-ffi',
   '--features',
   'test-utils',
   '--locked',
@@ -186,11 +204,11 @@ Future<void> rustRelease() async {
   await _run('cargo', [
     'build',
     '-p',
-    'grin-ffi',
+    'epic-ffi',
     '--release',
     '--locked',
   ], rust);
-  await _nmGate('$rust/target/release/libgrin_ffi.so');
+  await _nmGate('$rust/target/release/libepic_ffi.so');
 }
 
 Future<void> android() async {
@@ -208,14 +226,14 @@ Future<void> android() async {
         '24',
         'build',
         '-p',
-        'grin-ffi',
+        'epic-ffi',
         '--release',
         '--locked',
       ],
       rust,
       environment: {'ANDROID_NDK_HOME': _ndkHome, 'ANDROID_NDK_ROOT': _ndkHome},
     );
-    await _nmGate('$rust/target/${entry.key}/release/libgrin_ffi.so');
+    await _nmGate('$rust/target/${entry.key}/release/libepic_ffi.so');
   }
 }
 
@@ -223,8 +241,8 @@ Future<void> bindings() =>
     _run('dart', ['run', 'tool/regen_bindings.dart', '--check'], root);
 
 Future<void> dartAnalyze() async {
-  await _run('dart', ['analyze', '--fatal-infos'], grin);
-  // Only grin_native's own sources: example/ and test_consumer/ are
+  await _run('dart', ['analyze', '--fatal-infos'], epic);
+  // Only epic_native's own sources: example/ and test_consumer/ are
   // packages of their own with their own stages.
   await _run('dart', [
     'analyze',
@@ -233,37 +251,40 @@ Future<void> dartAnalyze() async {
     'test',
     'hook',
     'tool',
-  ], grinNative);
+  ], epicNative);
 }
 
 Future<void> dartFormat() => _run('dart', [
   'format',
   '--set-exit-if-changed',
-  'packages/grin',
-  'packages/grin_native/hook',
-  'packages/grin_native/lib',
-  'packages/grin_native/test',
-  'packages/grin_native/tool',
-  'packages/grin_native/example/lib',
-  'packages/grin_native/example/test',
-  'packages/grin_native/example/integration_test',
-  'packages/grin_native/test_consumer',
+  'packages/epic',
+  'packages/epic_native/hook',
+  'packages/epic_native/lib',
+  'packages/epic_native/test',
+  'packages/epic_native/tool',
+  'packages/epic_native/example/lib',
+  'packages/epic_native/example/test',
+  'packages/epic_native/example/integration_test',
+  'packages/epic_native/test_consumer',
   'tool',
 ], root);
 
 Future<void> dartTest() async {
-  await _run('dart', ['test'], grin);
-  await _run('dart', ['test'], grinNative);
+  await _run('dart', ['test'], epic);
+  await _run('dart', ['test'], epicNative);
 }
 
-// The URIs in [source]'s import and export directives that grin may not
-// use: dart:ffi, dart:io, dart:isolate, and any package but grin. Every
+// The URIs in [source]'s import and export directives that
+// epic may not use: dart:ffi, dart:io, dart:isolate, and any
+// package but itself. Every
 // quoted URI of a directive is checked, in either quote style, so the
 // conditional URIs after `if (...)` are covered as well.
 List<String> _forbiddenUris(String source) {
   final directive = RegExp(r'^\s*(?:import|export)\b([^;]*);', multiLine: true);
   final quoted = RegExp(r"""(['"])(.*?)\1""");
-  final forbidden = RegExp(r'^(?:dart:(?:ffi|io|isolate)|package:(?!grin/))');
+  final forbidden = RegExp(
+    r'^(?:dart:(?:ffi|io|isolate)|package:(?!epic/))',
+  );
   return [
     for (final d in directive.allMatches(source))
       for (final q in quoted.allMatches(d[1]!))
@@ -281,7 +302,7 @@ const _purityCases = {
     'dart:isolate',
   ],
   "export 'package:other/other.dart';": ['package:other/other.dart'],
-  "import 'package:grin/codec.dart';": <String>[],
+  "import 'package:epic/codec.dart';": <String>[],
   "import 'dart:convert' show jsonDecode;": <String>[],
   "// import 'dart:io';": <String>[],
 };
@@ -296,26 +317,22 @@ Future<void> webSmoke() async {
     }
   }
   final offenders = <String>[];
-  for (final entity in Directory('$grin/lib').listSync(recursive: true)) {
+  for (final entity in Directory('$epic/lib').listSync(recursive: true)) {
     if (entity is! File || !entity.path.endsWith('.dart')) continue;
     for (final uri in _forbiddenUris(entity.readAsStringSync())) {
       offenders.add('${entity.path.substring(root.length + 1)}: $uri');
     }
   }
   if (offenders.isNotEmpty) {
-    throw _GateFailure('native or foreign imports in grin: $offenders');
+    throw _GateFailure('native or foreign imports in epic: $offenders');
   }
-  stdout.writeln('packages/grin/lib: no dart:ffi, dart:io, dart:isolate');
-  final out = await Directory.systemTemp.createTemp('grin_web_smoke_');
+  stdout.writeln(
+    'packages/epic/lib: no dart:ffi, dart:io, dart:isolate',
+  );
+  final out = await Directory.systemTemp.createTemp('epic_web_smoke_');
   try {
     final js = '${out.path}/web_smoke.js';
-    await _run('dart', [
-      'compile',
-      'js',
-      '-o',
-      js,
-      'tool/web_smoke.dart',
-    ], grin);
+    await _run('dart', ['compile', 'js', '-o', js, 'tool/web_smoke.dart'], epic);
     final node = await Process.run('which', ['node']);
     if (node.exitCode != 0) {
       stdout.writeln('node not found; compiled only');
@@ -357,11 +374,13 @@ Future<void> flutterBuild() async {
 Future<void> _dnixSymbols(Iterable<String> paths) async {
   if (paths.isEmpty) {
     final lock = jsonDecode(
-      File('$grinNative/dnix.lock').readAsStringSync(),
+      File('$epicNative/dnix.lock').readAsStringSync(),
     ) as Map<String, Object?>;
     final files = lock['files'] as Map<String, Object?>;
     if (files.isEmpty) throw _GateFailure('no libraries in dnix.lock');
-    paths = files.keys.map((key) => '$grinNative/.dart_tool/dnix/$key');
+    paths = files.keys.map(
+      (key) => '$epicNative/.dart_tool/dnix/$key',
+    );
   }
   for (final path in paths) {
     final dir = Directory(path);
@@ -374,10 +393,10 @@ Future<void> _dnixSymbols(Iterable<String> paths) async {
             .listSync(recursive: true, followLinks: false)
             .whereType<File>()
             .map((file) => file.path)
-            .where(RegExp(r'(libgrin_ffi\.(so|dylib)|grin_ffi\.dll)$').hasMatch)
+            .where(RegExp(r'(libepic_ffi\.(so|dylib)|epic_ffi\.dll)$').hasMatch)
             .toList()
           ..sort();
-    if (libraries.isEmpty) throw _GateFailure('no Grin libraries in $path');
+    if (libraries.isEmpty) throw _GateFailure('no EPIC libraries in $path');
     for (final library in libraries) {
       await _nmGate(library);
     }
@@ -390,7 +409,7 @@ Future<void> _nmGate(String path) async {
   final List<String> symbols;
   if (path.endsWith('.dll')) {
     final out = await _capture('llvm-readobj', ['--coff-exports', path], root);
-    symbols = RegExp(r'Name: (grin_\w+)')
+    symbols = RegExp(r'Name: (epic_\w+)')
         .allMatches(out)
         .map((m) => m.group(1)!)
         .toList();
@@ -406,12 +425,12 @@ Future<void> _nmGate(String path) async {
     symbols = out
         .split('\n')
         .map((line) => line.trim())
-        .where((name) => name.startsWith(apple ? '_grin_' : 'grin_'))
+        .where((name) => name.startsWith(apple ? '_epic_' : 'epic_'))
         .map((name) => apple ? name.substring(1) : name)
         .toList();
   }
-  final test = symbols.where((s) => s.startsWith('grin_test_')).toList();
-  final standard = symbols.where((s) => !s.startsWith('grin_test_')).toSet();
+  final test = symbols.where((s) => s.startsWith('epic_test_')).toList();
+  final standard = symbols.where((s) => !s.startsWith('epic_test_')).toSet();
   stdout.writeln(
     'nm ${file.uri.pathSegments.last}: ${standard.length} standard, '
     '${test.length} test symbols',
@@ -421,7 +440,7 @@ Future<void> _nmGate(String path) async {
   }
   if (standard.length != _standardSymbolCount) {
     throw _GateFailure(
-      '$path exports ${standard.length} grin_ symbols, expected '
+      '$path exports ${standard.length} epic_ symbols, expected '
       '$_standardSymbolCount',
     );
   }
@@ -479,11 +498,11 @@ List<String> _listArg(List<String> args, String name) {
 
 String _repoRoot() {
   var dir = Directory.current;
-  while (!Directory('${dir.path}/packages/grin').existsSync() ||
+  while (!Directory('${dir.path}/packages/epic').existsSync() ||
       !File('${dir.path}/pubspec.yaml').existsSync()) {
     final parent = dir.parent;
     if (parent.path == dir.path) {
-      stderr.writeln('run from inside the grin repository');
+      stderr.writeln('run from inside the epic repository');
       exit(2);
     }
     dir = parent;

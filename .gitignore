@@ -5,5 +5,5 @@ target/
 .dart_tool/
 build/
 .dnix-build
-/packages/grin_native/result
-/packages/grin_native/result-*
+/packages/epic_native/result
+/packages/epic_native/result-*

@@ -1,0 +1,19 @@
+name: epic
+description: A backend-neutral EPIC wallet API in pure Dart. Wallet and backend interfaces, typed models, exceptions, exact amount units and events.
+version: 0.0.1
+homepage: https://github.com/cypherstack/epic
+repository: https://github.com/cypherstack/epic/tree/main/packages/epic
+issue_tracker: https://github.com/cypherstack/epic/issues
+topics:
+  - epic
+  - mimblewimble
+  - cryptocurrency
+  - wallet
+resolution: workspace
+
+environment:
+  sdk: ^3.13.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.26.0

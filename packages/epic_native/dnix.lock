@@ -1,0 +1,18 @@
+{
+  "release": "96e1ff90f76f",
+  "date": "2026-12-18",
+  "files": {
+    "aarch64-apple-darwin/libepic_ffi.dylib": "7bc68ff8a7facf9f59a15f58c8416ac43cacf8017d7e8e4b13ccbf1718ddacb8",
+    "aarch64-apple-ios-sim/libepic_ffi.dylib": "c023336cccad769b8b9226b80cd3a743be89ccf31c32beccdf2be05bee2b6deb",
+    "aarch64-apple-ios/libepic_ffi.dylib": "19b5b38fbb2166f7ede04ad457879906567b3a01b8083052074cfbe38c3fe9c7",
+    "aarch64-linux-android/libepic_ffi.so": "f2faa4114ff948be403bab409f9334e959e1243d84f5ae654f3a0a80ea1ade0f",
+    "aarch64-pc-windows-gnullvm/epic_ffi.dll": "0e3f46ed26b5e6e75d1cf6778e7654b91e7e2d8af04fcbb143b3a5bc286aee5b",
+    "aarch64-unknown-linux-gnu/libepic_ffi.so": "d6e487624f3e4a06609e944cbb5dc8dbbb67ad864b49fe061a12b4b6f6edb660",
+    "armv7-linux-androideabi/libepic_ffi.so": "d5b0f9bc453dcff7a82a63c6ed398130308dd9223a95c7036c9f12b785fadde5",
+    "x86_64-apple-darwin/libepic_ffi.dylib": "5bc55cf5a5a4b6e283b03630c8aacce131984ede2bd49caf0bd77e5e4e3a9dd9",
+    "x86_64-apple-ios/libepic_ffi.dylib": "f24f12b92c80dfebff705c66a1bf40d897aa9b7a748e2e2b5ff7537364b7631f",
+    "x86_64-linux-android/libepic_ffi.so": "157c4ada6d3dcfa441dc9b6c272a44875c2f4158b5119c3654143e5ea8f2631a",
+    "x86_64-pc-windows-msvc/epic_ffi.dll": "352c7f147891355951f3fe401d1bb732d046619c88a30c192fd578df43231f8a",
+    "x86_64-unknown-linux-gnu/libepic_ffi.so": "8bea688a116f09eebcf73a6c5f08f0d869e1cf9d6327b970b3d1a64de0c273e6"
+  }
+}

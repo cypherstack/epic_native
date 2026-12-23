@@ -1,4 +1,6 @@
 # Keep the native build inputs identical in Windows and Unix checkouts.
-packages/grin_native/rust/** text eol=lf
-packages/grin_native/dnix.* text eol=lf
-packages/grin_native/flake.* text eol=lf
+packages/epic_native/rust/** text eol=lf
+packages/epic_native/dnix.* text eol=lf
+packages/epic_native/flake.* text eol=lf
+# Wallet files written by flutter_libepic's library; never convert them.
+packages/epic_native/test/fixtures/*/wallet/** binary

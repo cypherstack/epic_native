@@ -1,22 +1,22 @@
-name: grin_workspace
-description: Pub workspace for the grin and grin_native packages. Not a package.
+name: epic_workspace
+description: Pub workspace for the epic and epic_native packages. Not a package.
 publish_to: none
 
 environment:
   sdk: ^3.13.0
 
 workspace:
-  - packages/grin
-  - packages/grin_native
-  - packages/grin_native/example
-  - packages/grin_native/test_consumer
+  - packages/epic
+  - packages/epic_native
+  - packages/epic_native/example
+  - packages/epic_native/test_consumer
 
 # Applies to every build resolved from this workspace (dart test, the
 # example app). Stack Wallet sets its own block; see
-# packages/grin_native/README.md.
+# packages/epic_native/README.md.
 hooks:
   user_defines:
-    grin_native:
-      # Export grin_test_* so dart test can drive an in-process chain.
+    epic_native:
+      # Export epic_test_* so dart test can drive an in-process chain.
       # Never set it in an app.
       test_utils: true

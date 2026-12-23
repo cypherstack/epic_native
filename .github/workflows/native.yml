@@ -8,12 +8,12 @@ on:
     paths: &native-inputs
       - .github/workflows/native.yml
       - .gitattributes
-      - packages/grin_native/dnix.json
-      - packages/grin_native/dnix.lock
-      - packages/grin_native/flake.nix
-      - packages/grin_native/flake.lock
-      - packages/grin_native/pubspec.yaml
-      - packages/grin_native/rust/**
+      - packages/epic_native/dnix.json
+      - packages/epic_native/dnix.lock
+      - packages/epic_native/flake.nix
+      - packages/epic_native/flake.lock
+      - packages/epic_native/pubspec.yaml
+      - packages/epic_native/rust/**
   pull_request:
     paths: *native-inputs
   workflow_dispatch:
@@ -29,5 +29,5 @@ jobs:
   native:
     uses: cypherstack/dnix/.github/workflows/native.yml@c716efca2ec9c89ee5fdaa5e2a4fc7fc708e9f27
     with:
-      package-dir: packages/grin_native
+      package-dir: packages/epic_native
       macos-runner: xcode-27

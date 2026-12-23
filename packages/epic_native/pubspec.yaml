@@ -1,0 +1,32 @@
+name: epic_native
+description: A EPIC wallet for Dart and Flutter with a native Rust backend built with dnix.
+version: 0.0.1
+homepage: https://github.com/cypherstack/epic_native
+repository: https://github.com/cypherstack/epic_native/tree/main/packages/epic_native
+issue_tracker: https://github.com/cypherstack/epic_native/issues
+topics:
+  - epic
+  - mimblewimble
+  - cryptocurrency
+  - wallet
+  - ffi
+resolution: workspace
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  code_assets: ^1.2.1
+  # Pin the matching dnix release commit in flake.nix and the native workflow.
+  dnix: ^0.1.0
+  ffi: ^2.1.0
+  hooks: ^2.2.0
+  meta: ^1.16.0
+  # Local Cargo releases and the in-process test chain.
+  native_toolchain_rust: ^1.0.6
+
+dev_dependencies:
+  ffigen: ^21.0.0
+  lints: ^6.0.0
+  path: ^1.9.0
+  test: ^1.26.0
