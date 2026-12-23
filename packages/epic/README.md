@@ -1,16 +1,16 @@
 # epic
 
-A backend-neutral Dart API for a [Epic Cash](https://www.epic.mw)
+A backend-neutral Dart API for an [Epic Cash](https://epiccash.com)
 (EPIC) wallet.
 
 It includes:
 
 - `EpicWalletBackend` for creating, restoring, opening, deleting and
   validating wallets
-- `EpicWalletApi` for balances, scans, transactions, slate exchanges carried
-  as Slatepacks, Epicbox and HTTP sends, the Epicbox listener and cancellation
+- `EpicWalletApi` for balances, scans, transactions, slate exchanges by
+  hand, Epicbox and HTTP sends, the Epicbox listener and cancellation
 - typed models, wallet events, and a sealed `EpicException` hierarchy
-- `parseEpic` and `formatEpic` for exact `BigInt` base units amounts
+- `parseEpic` and `formatEpic` for exact `BigInt` amounts in base units
 
 The package is pure Dart with no runtime dependencies, so it runs anywhere
 Dart does, including the web. Use it for code that works with any wallet
@@ -25,7 +25,7 @@ Future<String> addressFor(
 ) async {
   final wallet = await backend.open(config: config, password: 'password');
   try {
-    return (await wallet.getAddress()).epicboxAddress;
+    return (await wallet.getAddress()).addressOn(EpicboxServer());
   } finally {
     await wallet.close();
   }

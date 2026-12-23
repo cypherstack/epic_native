@@ -1,5 +1,5 @@
 name: epic_native
-description: A EPIC wallet for Dart and Flutter with a native Rust backend built with dnix.
+description: An EPIC wallet for Dart and Flutter with a native Rust backend built with dnix.
 version: 0.0.1
 homepage: https://github.com/cypherstack/epic_native
 repository: https://github.com/cypherstack/epic_native/tree/main/packages/epic_native

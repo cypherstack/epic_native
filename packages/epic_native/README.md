@@ -1,18 +1,20 @@
 # epic_native
 
-A [Epic Cash](https://www.epic.mw) (EPIC) wallet for Dart and Flutter. The package contains
-the wallet API, its models and exceptions, and a native backend built from
-the EPIC wallet Rust crates. A Dart build hook uses
+An [Epic Cash](https://epiccash.com) (EPIC) wallet for Dart and Flutter.
+The package contains the wallet API, its models and exceptions, and a
+native backend built from the EPIC wallet Rust crates. A Dart build hook uses
 [dnix](https://pub.dev/packages/dnix) to download or build the library
 and bundle it as a code asset. No plugin registration is needed.
 
 You can also [build directly with Cargo](#build-options).
 
 The Rust crates come from
-[cypherstack/epic-wallet](https://github.com/cypherstack/epic-wallet), with
-EPIC core from [cypherstack/epic-node](https://github.com/cypherstack/epic-node),
-at the revisions pinned in `rust/Cargo.toml`. They are the revisions
-flutter_libepic used, so a wallet it wrote opens unchanged.
+[cypherstack/epic-wallet](https://github.com/cypherstack/epic-wallet) at the
+revision pinned in `rust/Cargo.toml`, with the node crates from
+[EpicCash/epic](https://github.com/EpicCash/epic) and
+[cypherstack/epic](https://github.com/cypherstack/epic) at the revisions
+`rust/Cargo.lock` holds. They are the revisions flutter_libepiccash used, so
+a wallet it wrote opens unchanged.
 
 ## Features
 
@@ -20,11 +22,12 @@ flutter_libepic used, so a wallet it wrote opens unchanged.
   phrases; change the password.
 - Balances, transaction history and chain height, with scanning in ranges
   of blocks.
-- Slate exchanges by hand (create, receive, finalize) with the slates
-  carried as Slatepacks, optionally encrypted for the recipient, and
-  decoding a Slatepack with or without a wallet.
-- Sends through an Epicbox relay and direct HTTP sends, and an Epicbox
-  listener that receives payments while it runs.
+- Slate exchanges by hand (create, receive, finalize), with the slates as
+  the JSON text other EPIC wallets read and write.
+- Direct HTTP sends, which complete in one call, and sends through an
+  Epicbox server.
+- An Epicbox listener per wallet that receives payments and completes the
+  wallet's own Epicbox sends while it runs, and that can be stopped.
 - Fee estimates and cancelling transactions.
 - Epicbox and HTTP address validation and node connection checks.
 
@@ -37,9 +40,9 @@ The default build downloads the native release on first use. dnix checks
 the library's SHA-256 against `dnix.lock` before bundling it and reuses a
 verified copy on later builds. This mode needs no local Rust or Nix setup.
 
-The package supports Android API 21+ (arm, arm64, x64), iOS 13+ (14+ on
-arm64 simulators), macOS 11+ and Linux with glibc 2.28+ on x64 and arm64,
-and Windows on x64. These are the targets flutter_libepic had. The web is
+The package supports Android API 24+ (arm, arm64, x64), iOS 13+ (14+ on
+arm64 simulators), macOS 12+ and Linux with glibc 2.28+ on x64 and arm64,
+and Windows on x64. These are the targets flutter_libepiccash had. The web is
 not supported.
 
 ## Usage
@@ -66,23 +69,35 @@ Future<void> main() async {
 ```
 
 `EpicWalletClient` implements `EpicWalletApi`. Code that should not depend on
-the native backend can take a `EpicWalletBackend` and be given a
+the native backend can take an `EpicWalletBackend` and be given an
 `EpicNativeBackend`, or a fake in tests. Amounts are exact `BigInt` base units;
 `parseEpic` and `formatEpic` convert them to and from text.
 
 The example app in `example/` opens a Floonet wallet through the native
 library.
 
-### One network and one listener per process
+### One network per process
 
 The EPIC crates keep the network (mainnet, Floonet or a test network) in
-process-wide state. A process should open wallets of one network only.
-They also allow one Epicbox listener at a time. `startListener` throws a
-`EpicWalletBusyException` with the running listener's id while another
-wallet's listener holds that slot, and `EpicWalletClient.currentListener`,
-`listenerStatus` and `stopListener` work without the wallet that started
-it. A listener keeps its wallet's directory open after `close()` until it
-has ended.
+process-wide state, so a process holds wallets of one network at a time.
+The first wallet that is created, restored or opened sets it. While any
+wallet is open, a call for another network throws an
+`EpicNotSupportedException`; once the last one is closed another network
+can be used. Checking an Epicbox address counts as well, since its form
+depends on the network.
+
+### The Epicbox listener
+
+`startListener` returns once the wallet is subscribed to its address on the
+server. A wallet has one listener, and each wallet can have its own. A
+listener does not reconnect: it ends when its connection does, so look at
+`listenerStatus` from time to time and start it again when it has exited.
+`stopListener` ends a running one, and closing the wallet stops its
+listener.
+
+A send to an Epicbox address posts the slate and returns. The transaction
+is finalized and posted when the other wallet's answer arrives, so the
+sending wallet's listener has to run on the same server until then.
 
 ## Build options
 
@@ -104,7 +119,8 @@ hooks:
   [rustup](https://rustup.rs), the version in `rust/rust-toolchain.toml`
   and the platform's native toolchain. It skips dnix downloads, Nix and
   `dnix.lock` verification. Pub still resolves the dnix Dart dependency.
-  An Apple Silicon Mac without Rosetta also needs `protoc` on `PATH`.
+  The build compiles RandomX and ProgPoW, which need `cmake` and a C++
+  compiler on `PATH`.
 
 To use a mirror in `prebuilt` mode, set `mirror` under `epic_native` to a
 URL such as `https://mirror.example/epic_native/{tag}/{asset}`. dnix still
@@ -150,8 +166,8 @@ default build needs those files.
 When upgrading dnix, update the hosted dependency and pin its release
 commit in both `flake.nix` and `.github/workflows/native.yml`. Run
 `nix flake lock` in this package before rebuilding. The Rust build scripts
-compile protobuf definitions; `dnix.json` adds `protoc` under `rust.tools`
-and points `PROTOC` at it.
+compile RandomX and ProgPoW with CMake; `dnix.json` adds `cmake` under
+`rust.tools`.
 
 ## Libraries
 

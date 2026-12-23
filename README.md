@@ -1,6 +1,6 @@
 # Epic Cash for Dart
 
-Dart and Flutter packages for [Epic Cash](https://www.epic.mw) (EPIC)
+Dart and Flutter packages for [Epic Cash](https://epiccash.com) (EPIC)
 wallets.
 
 | Package | Source | |
@@ -12,7 +12,8 @@ An application that uses EPIC wallets depends on `epic_native` alone.
 
 The Rust crates come from
 [cypherstack/epic-wallet](https://github.com/cypherstack/epic-wallet), with
-EPIC core from [cypherstack/epic-node](https://github.com/cypherstack/epic-node).
+the node crates from [EpicCash/epic](https://github.com/EpicCash/epic) and
+[cypherstack/epic](https://github.com/cypherstack/epic).
 
 ## Development
 
@@ -23,8 +24,9 @@ packages' analysis and tests.
 
 `tool/regtest.sh` starts a private chain and runs payments against the
 `epic-wallet` command line wallet. With `EPIC_LEGACY_LIB` set to
-flutter_libepic's native library it also pays in both directions between
-this package and that library. The wallets under
+flutter_libepiccash's native library it also pays in both directions between
+this package and that library, as slates and over an Epicbox server, and
+takes over a wallet that library used. The wallets under
 `packages/epic_native/test/fixtures` were written by that
 library through `tool/legacy_fixture.dart`; `test/legacy_wallet_test.dart`
 opens them.
@@ -43,7 +45,7 @@ dart tool/ci.dart --dnix-symbols
 This checks every library listed in `dnix.lock` under
 `packages/epic_native/.dart_tool/dnix/` after `update_lock.dart`. To check
 a subset, pass one or more files or directories after `--dnix-symbols`.
-The command runs only the export check. Each library must export 32
+The command runs only the export check. Each library must export 30
 standard `epic_*` symbols and no `epic_test_*` symbols.
 
 ## License
