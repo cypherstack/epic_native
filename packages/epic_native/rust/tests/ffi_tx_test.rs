@@ -318,6 +318,7 @@ fn send_as_slates() {
     let s3 = finalize(alice, &slate_json(&s2)).unwrap();
     assert_eq!(s3["slate_id"], id.as_str());
     assert_eq!(s3["posted"], true);
+    assert!(s3.get("post_error").is_none(), "{s3}");
     assert_eq!(u(&s3["amount"]), amount);
     assert_eq!(u(&s3["fee"]), FEE);
     let j: Value = serde_json::from_str(s(&s3["slate_json"])).unwrap();
@@ -439,6 +440,7 @@ fn a_refused_broadcast_is_reported_as_not_posted() {
     assert!(refuse_next_post(alice));
     let s3 = finalize(alice, &slate_json(&s2)).unwrap();
     assert_eq!(s3["posted"], false);
+    assert!(!s(&s3["post_error"]).is_empty(), "{s3}");
     assert_eq!(s3["slate_id"], id.as_str());
     // Nothing reached the chain.
     assert_eq!(

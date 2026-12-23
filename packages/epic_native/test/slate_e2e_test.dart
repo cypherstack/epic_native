@@ -109,6 +109,7 @@ void main() {
 
     final s3 = await w.alice.finalize(s2.slateJson);
     expect(s3.posted, isTrue);
+    expect(s3.postError, isNull);
     expect(s3.slate.slateId, id);
     expect(s3.slate.amount, amount);
     expect(s3.slate.fee, fee);

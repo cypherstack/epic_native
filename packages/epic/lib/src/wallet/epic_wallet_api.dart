@@ -220,7 +220,8 @@ abstract interface class EpicWalletApi {
   ///
   /// [slateJson] is the slate the recipient handed back.
   /// A transaction the node does not take is still finalized in the
-  /// wallet: the call succeeds with `posted` false.
+  /// wallet: the call succeeds with `posted` false and the node's answer in
+  /// `postError`.
   ///
   /// Throws [EpicNotFoundException] for a slate this wallet did not start
   /// or has already finalized.

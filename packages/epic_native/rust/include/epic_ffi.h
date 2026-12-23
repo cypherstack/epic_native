@@ -315,7 +315,8 @@ struct EpicFfiResult epic_tx_receive(uint64_t handle, const char *slate_json);
  Finalizes a send with the recipient's slate and posts the transaction.
  Returns `{"slate_id", "amount", "fee", "commit_id", "slate_json",
  "posted"}`. A transaction the node did not take is still finalized in
- the wallet: the call succeeds with `posted` false.
+ the wallet: the call succeeds with `posted` false and the reason in
+ `"post_error"`.
  */
 struct EpicFfiResult epic_tx_finalize(uint64_t handle, const char *slate_json);
 

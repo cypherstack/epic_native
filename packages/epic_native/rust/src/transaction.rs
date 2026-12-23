@@ -212,6 +212,9 @@ struct SlateOut {
     /// Only `epic_tx_finalize` sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     posted: Option<bool>,
+    /// What the node answered when `epic_tx_finalize` could not post.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_error: Option<String>,
 }
 
 fn first_output_commit(slate: &Slate) -> Option<String> {
@@ -227,6 +230,7 @@ fn slate_out(slate: &Slate) -> Result<SlateOut, EpicError> {
         commit_id: first_output_commit(slate),
         slate_json: slate_json_out(slate)?,
         posted: None,
+        post_error: None,
     })
 }
 
@@ -595,7 +599,8 @@ pub unsafe extern "C" fn epic_tx_receive(handle: u64, slate_json: *const c_char)
 /// Finalizes a send with the recipient's slate and posts the transaction.
 /// Returns `{"slate_id", "amount", "fee", "commit_id", "slate_json",
 /// "posted"}`. A transaction the node did not take is still finalized in
-/// the wallet: the call succeeds with `posted` false.
+/// the wallet: the call succeeds with `posted` false and the reason in
+/// `"post_error"`.
 // # Safety
 // Every pointer argument must be NULL or point to a NUL-terminated string
 // that stays valid and unchanged until the call returns.
@@ -608,18 +613,19 @@ pub unsafe extern "C" fn epic_tx_finalize(handle: u64, slate_json: *const c_char
         let finalized = with_backend(&session, |w, mask| {
             Ok(owner::finalize_tx(w, mask, &slate)?)
         })?;
-        let posted = match session
+        let post_error = match session
             .node_client()
             .and_then(|c| Ok(c.post_tx(&finalized.tx, true)?))
         {
-            Ok(()) => true,
+            Ok(()) => None,
             Err(e) => {
                 log::warn!("slate {}: posting failed: {}", finalized.id, e.message);
-                false
+                Some(e.message)
             }
         };
         let mut out = slate_out(&finalized).map_err(|e| with_slate_id(e, &finalized.id))?;
-        out.posted = Some(posted);
+        out.posted = Some(post_error.is_none());
+        out.post_error = post_error;
         to_json(&out)
     }
 }

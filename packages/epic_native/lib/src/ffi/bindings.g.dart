@@ -169,7 +169,8 @@ external EpicFfiResult epic_tx_estimate_fee(
 /// Finalizes a send with the recipient's slate and posts the transaction.
 /// Returns `{"slate_id", "amount", "fee", "commit_id", "slate_json",
 /// "posted"}`. A transaction the node did not take is still finalized in
-/// the wallet: the call succeeds with `posted` false.
+/// the wallet: the call succeeds with `posted` false and the reason in
+/// `"post_error"`.
 @ffi.Native<EpicFfiResult Function(ffi.Uint64, ffi.Pointer<ffi.Char>)>()
 external EpicFfiResult epic_tx_finalize(
   int handle,

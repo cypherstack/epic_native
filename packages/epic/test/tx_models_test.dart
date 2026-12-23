@@ -151,7 +151,15 @@ void main() {
         _slateJson()..['posted'] = false,
       );
       expect(held.posted, isFalse);
+      expect(held.postError, isNull);
       expect(held, isNot(posted));
+      final refused = EpicFinalizeResult.fromJson(
+        _slateJson()
+          ..['posted'] = false
+          ..['post_error'] = 'the node said no',
+      );
+      expect(refused.postError, 'the node said no');
+      expect(refused, isNot(held));
       expect(
         () => EpicFinalizeResult.fromJson(_slateJson()),
         throwsFormatException,
