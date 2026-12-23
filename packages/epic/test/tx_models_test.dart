@@ -1,17 +1,15 @@
 import 'package:epic/epic.dart';
 import 'package:test/test.dart';
 
-const String _alice = 'xmgEvZ4MCCGMJnRnNXKHBbHmSGWQchNr9uZpY5J1XXnsCjS7ZqLR';
+const String _alice = 'esXZjUUQRfTRPVkZtYVFYqL5V7s9LEm1CZtvU9JhsQwQmW2KDV5s';
 const String _slateId = '2b1c7f2e-9d4a-4b8e-a3c5-0f6d1e2a3b4c';
 const String _excess =
     '08a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff';
-const String _senderKey =
-    '0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeef';
 
 Map<String, Object?> _slateJson() => <String, Object?>{
   'slate_id': _slateId,
-  'amount': 1000000000,
-  'fee': 8000000,
+  'amount': 100000000,
+  'fee': 800000,
   'commit_id': _excess,
   'slate_json': '{"id":"$_slateId"}',
 };
@@ -21,16 +19,16 @@ Map<String, Object?> _entryJson() => <String, Object?>{
   'parent_key_id': '0200000000000000000000000000000000',
   'slate_id': _slateId,
   'type': 'TxSent',
-  'address': 'epicbox://$_alice',
+  'address': '$_alice@epicbox.epiccash.com',
   'creation_ts': '2026-03-01T12:30:45.123456789Z',
   'confirmation_ts': '2026-03-01T12:45:00Z',
   'confirmed': true,
-  'output_height': 6,
+  'confirmation_height': 7,
   'num_inputs': 1,
   'num_outputs': 1,
-  'amount_credited': 1372952380,
-  'amount_debited': 2380952380,
-  'fee': 8000000,
+  'amount_credited': 1357120000,
+  'amount_debited': 1457920000,
+  'fee': 800000,
   'ttl_cutoff_height': null,
   'messages': <Object?>[
     <String, Object?>{
@@ -49,7 +47,7 @@ Map<String, Object?> _entryJson() => <String, Object?>{
   'stored_tx': '$_slateId.epictx',
   'kernel_excess': _excess,
   'kernel_lookup_min_height': 4,
-  'reverted_after_secs': null,
+  'payment_proof': null,
 };
 
 void main() {
@@ -62,26 +60,40 @@ void main() {
       expect(EpicTxType.txSentCancelled.isCancelled, isTrue);
       expect(EpicTxType.txReceivedCancelled.isCancelled, isTrue);
       expect(EpicTxType.txSent.isCancelled, isFalse);
-      expect(EpicTxType.txReverted.isCancelled, isFalse);
+      expect(EpicTxType.parse('TxSentCreated'), EpicTxType.txSentCreated);
+      expect(EpicTxType.parse('TxSentMempool'), EpicTxType.txSentMempool);
+      expect(
+        EpicTxType.parse('TxReceivedMempool'),
+        EpicTxType.txReceivedMempool,
+      );
+      expect(EpicTxType.values.where((t) => t.isSent), [
+        EpicTxType.txSent,
+        EpicTxType.txSentCreated,
+        EpicTxType.txSentMempool,
+      ]);
+      expect(EpicTxType.values.where((t) => t.isReceived), [
+        EpicTxType.txReceived,
+        EpicTxType.txReceivedMempool,
+      ]);
     });
   });
 
   group('EpicFeeEstimate', () {
     test('fromJson reads every field', () {
       final estimate = EpicFeeEstimate.fromJson({
-        'fee': 8000000,
-        'amount': 1000000000,
-        'total': 2380952380,
+        'fee': 800000,
+        'amount': 100000000,
+        'total': 1457920000,
       });
-      expect(estimate.fee, BigInt.from(8000000));
-      expect(estimate.amount, BigInt.from(1000000000));
-      expect(estimate.total, BigInt.from(2380952380));
+      expect(estimate.fee, BigInt.from(800000));
+      expect(estimate.amount, BigInt.from(100000000));
+      expect(estimate.total, BigInt.from(1457920000));
       expect(
         estimate,
         EpicFeeEstimate(
-          fee: BigInt.from(8000000),
-          amount: BigInt.from(1000000000),
-          total: BigInt.from(2380952380),
+          fee: BigInt.from(800000),
+          amount: BigInt.from(100000000),
+          total: BigInt.from(1457920000),
         ),
       );
     });
@@ -98,8 +110,8 @@ void main() {
     test('fromJson reads the slate document', () {
       final slate = EpicSlate.fromJson(_slateJson());
       expect(slate.slateId, _slateId);
-      expect(slate.amount, BigInt.from(1000000000));
-      expect(slate.fee, BigInt.from(8000000));
+      expect(slate.amount, BigInt.from(100000000));
+      expect(slate.fee, BigInt.from(800000));
       expect(slate.commitId, _excess);
       expect(slate.slateJson, '{"id":"$_slateId"}');
       expect(EpicSlate.fromJson(_slateJson()), slate);
@@ -135,84 +147,15 @@ void main() {
       expect(posted.posted, isTrue);
       expect(posted.slate, EpicSlate.fromJson(_slateJson()));
 
-      final held = EpicFinalizeResult.fromJson(_slateJson()..['posted'] = false);
+      final held = EpicFinalizeResult.fromJson(
+        _slateJson()..['posted'] = false,
+      );
       expect(held.posted, isFalse);
       expect(held, isNot(posted));
       expect(
         () => EpicFinalizeResult.fromJson(_slateJson()),
         throwsFormatException,
       );
-    });
-  });
-
-  group('Slatepacks', () {
-    test('EpicSlatepack.fromJson', () {
-      final plain = EpicSlatepack.fromJson({
-        'slatepack': 'BEGINSLATE_BIN. abc. ENDSLATE_BIN.',
-        'is_encrypted': false,
-      });
-      expect(plain.armored, startsWith('BEGINSLATE_BIN.'));
-      expect(plain.isEncrypted, isFalse);
-      expect(
-        plain,
-        isNot(
-          EpicSlatepack.fromJson({
-            'slatepack': 'BEGINSLATE_BIN. abc. ENDSLATE_BIN.',
-            'is_encrypted': true,
-          }),
-        ),
-      );
-    });
-
-    test('EpicSlatepackContent.parse', () {
-      for (final content in EpicSlatepackContent.values) {
-        expect(EpicSlatepackContent.parse(content.wireName), content);
-      }
-      expect(
-        EpicSlatepackContent.parse('SendMaybe'),
-        EpicSlatepackContent.unknown,
-      );
-    });
-
-    test('EpicSlatepackInfo reads an encrypted first slate', () {
-      final json = <String, Object?>{
-        'slate_id': _slateId,
-        'amount': 1000000000,
-        'fee': 8000000,
-        'content': 'SendInitial',
-        'sender': _senderKey,
-        'recipient': 'ff' * 32,
-        'is_encrypted': true,
-        'slate_json': '{"id":"$_slateId"}',
-      };
-      final info = EpicSlatepackInfo.fromJson(json);
-      expect(info.slateId, _slateId);
-      expect(info.amount, BigInt.from(1000000000));
-      expect(info.fee, BigInt.from(8000000));
-      expect(info.content, EpicSlatepackContent.sendInitial);
-      expect(info.sender, _senderKey);
-      expect(info.recipient, 'ff' * 32);
-      expect(info.isEncrypted, isTrue);
-      expect(info.slateJson, '{"id":"$_slateId"}');
-      expect(EpicSlatepackInfo.fromJson(Map.of(json)), info);
-      expect(EpicSlatepackInfo.fromJson(Map.of(json)).hashCode, info.hashCode);
-    });
-
-    test('EpicSlatepackInfo reads a plain answer', () {
-      final info = EpicSlatepackInfo.fromJson({
-        'slate_id': _slateId,
-        'amount': 0,
-        'fee': 0,
-        'content': 'SendResponse',
-        'sender': null,
-        'recipient': null,
-        'is_encrypted': false,
-        'slate_json': '{}',
-      });
-      expect(info.content, EpicSlatepackContent.sendResponse);
-      expect(info.amount, BigInt.zero);
-      expect(info.sender, isNull);
-      expect(info.recipient, isNull);
     });
   });
 
@@ -223,7 +166,7 @@ void main() {
       expect(entry.parentKeyId, '0200000000000000000000000000000000');
       expect(entry.slateId, _slateId);
       expect(entry.type, EpicTxType.txSent);
-      expect(entry.address, 'epicbox://$_alice');
+      expect(entry.address, '$_alice@epicbox.epiccash.com');
       expect(
         entry.creationTime,
         DateTime.utc(2026, 3, 1, 12, 30, 45, 123, 456),
@@ -231,16 +174,16 @@ void main() {
       expect(entry.creationTime.isUtc, isTrue);
       expect(entry.confirmationTime, DateTime.utc(2026, 3, 1, 12, 45));
       expect(entry.confirmed, isTrue);
-      expect(entry.outputHeight, 6);
-      expect(entry.amountCredited, BigInt.from(1372952380));
-      expect(entry.amountDebited, BigInt.from(2380952380));
-      expect(entry.netAmount, BigInt.from(-1008000000));
-      expect(entry.fee, BigInt.from(8000000));
+      expect(entry.confirmationHeight, 7);
+      expect(entry.amountCredited, BigInt.from(1357120000));
+      expect(entry.amountDebited, BigInt.from(1457920000));
+      expect(entry.netAmount, BigInt.from(-100800000));
+      expect(entry.fee, BigInt.from(800000));
       expect(entry.ttlCutoffHeight, isNull);
       expect(entry.storedTx, '$_slateId.epictx');
       expect(entry.kernelExcess, _excess);
       expect(entry.kernelLookupMinHeight, 4);
-      expect(entry.revertedAfterSecs, isNull);
+      expect(entry.paymentProofJson, isNull);
       expect(entry.messages, hasLength(2));
       expect(entry.messages!.first.id, '0');
       expect(entry.messages!.first.message, 'lunch');
@@ -325,7 +268,8 @@ void main() {
         list,
       );
       expect(
-        () => EpicTxList.fromJson({'refreshed_from_node': false, 'txs': 'nope'}),
+        () =>
+            EpicTxList.fromJson({'refreshed_from_node': false, 'txs': 'nope'}),
         throwsFormatException,
       );
     });
@@ -333,8 +277,8 @@ void main() {
 
   group('EpicSendArgs', () {
     test('defaults match args_json', () {
-      expect(EpicSendArgs(amount: BigInt.from(1000000000)).toJson(), {
-        'amount': 1000000000,
+      expect(EpicSendArgs(amount: BigInt.from(100000000)).toJson(), {
+        'amount': 100000000,
         'min_confirms': 10,
         'selection_strategy_is_all': false,
         'message': null,
@@ -376,7 +320,10 @@ void main() {
     });
 
     test('equal arguments are equal', () {
-      expect(EpicSendArgs(amount: BigInt.one), EpicSendArgs(amount: BigInt.one));
+      expect(
+        EpicSendArgs(amount: BigInt.one),
+        EpicSendArgs(amount: BigInt.one),
+      );
       expect(
         EpicSendArgs(amount: BigInt.one),
         isNot(EpicSendArgs(amount: BigInt.two)),

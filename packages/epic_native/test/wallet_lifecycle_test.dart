@@ -15,7 +15,8 @@ void main() {
     final dir = await makeTempDir();
     final first = await createTestWallet(dir);
     final address = await first.getAddress();
-    expect(address.epicboxAddress, startsWith('epicbox://x'));
+    expect(address.publicKey, hasLength(52));
+    expect(address.index, 0);
     expect(first.walletDir, dir.path);
     expect(first.network, EpicNetwork.automatedTesting);
     await first.close();
@@ -267,7 +268,6 @@ void main() {
       wallet.send(EpicSendArgs(amount: BigInt.one), address: peer.url),
       offline,
     );
-    await expectLater(wallet.receive('{}'), offline);
     await expectLater(wallet.finalize('{}'), offline);
     await expectLater(wallet.cancelTransaction(txId: 0), offline);
     await expectLater(wallet.startListener(), offline);
@@ -277,7 +277,9 @@ void main() {
     expect(balance.refreshedFromNode, isFalse);
     final log = await wallet.getTransactions(refreshFromNode: false);
     expect(log.transactions, isEmpty);
-    expect((await wallet.getAddress()).publicKey, startsWith('x'));
+    expect((await wallet.getAddress()).publicKey, hasLength(52));
+    // A receive asks the node nothing, so it gets as far as the slate.
+    await expectLater(wallet.receive('{}'), throwsA(isA<EpicSlateException>()));
     await Future<void>.delayed(const Duration(milliseconds: 200));
     expect(node.connections, 0);
     expect(peer.connections, 0);
@@ -376,6 +378,33 @@ void main() {
       ),
       throwsA(isA<EpicInvalidArgumentException>()),
     );
+  });
+
+  test('a process holds wallets of one network at a time', () async {
+    final dir = await makeTempDir();
+    await createTestWallet(dir);
+    for (final other in [EpicNetwork.mainnet, EpicNetwork.floonet]) {
+      final otherDir = await makeTempDir();
+      await expectLater(
+        EpicWalletClient.create(
+          config: testConfig(otherDir, network: other),
+          mnemonic: knownMnemonic,
+          password: 'pw',
+        ),
+        throwsA(isA<EpicNotSupportedException>()),
+        reason: other.name,
+      );
+      // The refused create left nothing behind.
+      expect(otherDir.listSync(), isEmpty, reason: other.name);
+      await expectLater(
+        EpicWalletClient.open(
+          config: testConfig(dir, network: other),
+          password: 'pw',
+        ),
+        throwsA(isA<EpicNotSupportedException>()),
+        reason: other.name,
+      );
+    }
   });
 
   test('the events stream ends with EpicWalletClosed', () async {

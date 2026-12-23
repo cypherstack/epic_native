@@ -24,7 +24,8 @@ final class EpicSendArgs {
   final bool selectionStrategyIsAll;
 
   /// A note for the recipient. It travels in the slate and both wallets
-  /// keep it with the transaction. Null or empty for none.
+  /// keep it with the transaction. Null for none; an empty note is kept
+  /// as one.
   final String? message;
 
   /// The `args_json` of `epic_tx_init_send`, and of `epic_tx_send` once the

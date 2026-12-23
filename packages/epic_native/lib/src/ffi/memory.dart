@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:ffi';
 
+import 'package:epic_native/epic.dart';
 import 'package:ffi/ffi.dart';
 import 'package:meta/meta.dart';
-import 'package:epic_native/epic.dart';
 
 import 'bindings.g.dart' as bindings;
 

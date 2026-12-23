@@ -6,7 +6,7 @@ import '../internal/json_helpers.dart';
 ///
 /// There is one subclass per error code in the epic-ffi contract. The class
 /// is sealed, so a `switch` over
-/// a [EpicException] is checked for completeness. A code this version of the
+/// an [EpicException] is checked for completeness. A code this version of the
 /// package does not know maps to [EpicUnknownException].
 sealed class EpicException implements Exception {
   /// Creates an exception for the native error [code].
@@ -91,7 +91,11 @@ sealed class EpicException implements Exception {
 /// Code 1: a NULL, out-of-range value, bad URL, or a handle for
 /// another directory.
 final class EpicInvalidArgumentException extends EpicException {
-  const EpicInvalidArgumentException._(super.code, super.message, super.details);
+  const EpicInvalidArgumentException._(
+    super.code,
+    super.message,
+    super.details,
+  );
 }
 
 /// Code 2: a string argument was not valid UTF-8.
@@ -117,7 +121,11 @@ final class EpicWalletNotFoundException extends EpicException {
 
 /// Code 5: the password does not decrypt `wallet.seed`.
 final class EpicInvalidPasswordException extends EpicException {
-  const EpicInvalidPasswordException._(super.code, super.message, super.details);
+  const EpicInvalidPasswordException._(
+    super.code,
+    super.message,
+    super.details,
+  );
 }
 
 /// Code 6: the directory already holds a wallet.
@@ -178,8 +186,9 @@ final class EpicInsufficientFundsException extends EpicException {
   }
 }
 
-/// Code 11: a slate or Slatepack could not be parsed, encrypted or
-/// decrypted.
+/// Code 11: a slate could not be parsed or has a version this wallet does
+/// not take, or one that came over Epicbox could not be decrypted or
+/// checked.
 final class EpicSlateException extends EpicException {
   const EpicSlateException._(super.code, super.message, super.details);
 }
@@ -260,15 +269,19 @@ final class EpicNotSupportedException extends EpicException {
   const EpicNotSupportedException._(super.code, super.message, super.details);
 }
 
-/// Code 21: not a valid Epicbox address, URL or Slatepack recipient key, or
-/// an address for the other network.
+/// Code 21: not a valid Epicbox address or URL, or an address for another
+/// network.
 final class EpicInvalidAddressException extends EpicException {
   const EpicInvalidAddressException._(super.code, super.message, super.details);
 }
 
 /// Code 22: a bad word, checksum or length in a mnemonic.
 final class EpicInvalidMnemonicException extends EpicException {
-  const EpicInvalidMnemonicException._(super.code, super.message, super.details);
+  const EpicInvalidMnemonicException._(
+    super.code,
+    super.message,
+    super.details,
+  );
 }
 
 /// A code this version of the package has no class for. Codes are only ever

@@ -78,10 +78,13 @@ void main() {
       );
       // An explicit negative transaction id.
       expect(() => wallet.cancelTransaction(txId: -1), throwsArgumentError);
-      // A relay port outside 1 to 65535.
-      expect(() => wallet.startListener(epicboxPort: 0), throwsArgumentError);
-      expect(() => wallet.startListener(epicboxPort: 65536), throwsArgumentError);
-      expect(() => wallet.startListener(epicboxPort: -1), throwsArgumentError);
+      // An Epicbox port outside 1 to 65535.
+      for (final port in [0, 65536, -1]) {
+        expect(() => EpicboxServer(port: port), throwsArgumentError);
+      }
+      // An address index is unsigned 32 bit.
+      expect(() => wallet.getAddress(index: -1), throwsArgumentError);
+      expect(() => wallet.getAddress(index: 1 << 32), throwsArgumentError);
       // A listener id is unsigned.
       expect(() => EpicWalletClient.listenerStatus(-1), throwsArgumentError);
       expect(() => EpicWalletClient.stopListener(-1), throwsArgumentError);
@@ -124,7 +127,8 @@ void main() {
       expect(validation.kind, EpicAddressKind.unknown);
       expect(validation.address, 'http://example.invalid');
       expect(
-        EpicAddressValidation.fromJson({'kind': 'epicbox', 'address': 'u'}).kind,
+        EpicAddressValidation.fromJson({'kind': 'epicbox', 'address': 'u'})
+            .kind,
         EpicAddressKind.epicbox,
       );
     });

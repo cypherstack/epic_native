@@ -29,8 +29,8 @@ void main() {
     final bob = await wallet('bob');
     expect(alice.network, EpicNetwork.automatedTesting);
     expect(
-      (await alice.getAddress()).epicboxAddress,
-      isNot((await bob.getAddress()).epicboxAddress),
+      (await alice.getAddress()).publicKey,
+      isNot((await bob.getAddress()).publicKey),
     );
 
     final height = await EpicTestChain.mineBlocks(alice, 10);

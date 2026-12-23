@@ -12,7 +12,6 @@ final class EpicBalance {
     required this.amountImmature,
     required this.amountCurrentlySpendable,
     required this.amountLocked,
-    required this.amountReverted,
     required this.refreshedFromNode,
   });
 
@@ -42,7 +41,6 @@ final class EpicBalance {
         'amount_currently_spendable',
       ),
       amountLocked: readBigInt(json['amount_locked'], 'amount_locked'),
-      amountReverted: readBigInt(json['amount_reverted'], 'amount_reverted'),
       refreshedFromNode: readBool(
         json['refreshed_from_node'],
         'refreshed_from_node',
@@ -74,9 +72,6 @@ final class EpicBalance {
   /// Outputs locked by a transaction in progress.
   final BigInt amountLocked;
 
-  /// Outputs of transactions that were reverted by a reorganization.
-  final BigInt amountReverted;
-
   /// False when the node could not be reached and the stored state was
   /// returned instead.
   final bool refreshedFromNode;
@@ -95,7 +90,6 @@ final class EpicBalance {
       other.amountImmature == amountImmature &&
       other.amountCurrentlySpendable == amountCurrentlySpendable &&
       other.amountLocked == amountLocked &&
-      other.amountReverted == amountReverted &&
       other.refreshedFromNode == refreshedFromNode;
 
   @override
@@ -108,7 +102,6 @@ final class EpicBalance {
     amountImmature,
     amountCurrentlySpendable,
     amountLocked,
-    amountReverted,
     refreshedFromNode,
   );
 

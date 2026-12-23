@@ -2,10 +2,10 @@ import '../internal/json_helpers.dart';
 
 /// What an Epicbox listener is doing.
 enum EpicListenerStatus {
-  /// It has been started and its connection is not set up yet.
+  /// It has been started and is not subscribed to its address yet.
   starting,
 
-  /// It is connected, or trying to stay connected, to the relay.
+  /// It is connected to the server and subscribed to the wallet's address.
   running,
 
   /// It has been told to stop and has not ended yet.
@@ -23,13 +23,17 @@ enum EpicListenerStatus {
   }
 }
 
-/// The Epicbox listener of this process.
+/// The Epicbox listener of a wallet.
 ///
-/// There is one at a time, for one wallet. It is known by [id], so code
-/// that did not start it (after a hot restart, say) can still stop it.
+/// A wallet has one at a time. It is known by [id], which is all it takes
+/// to ask for its status or to stop it.
 final class EpicListenerInfo {
   /// Creates a listener record.
-  const EpicListenerInfo({required this.id, required this.walletHandle});
+  const EpicListenerInfo({
+    required this.id,
+    required this.walletHandle,
+    required this.address,
+  });
 
   /// Reads the native `epic_listener_start` or `epic_listener_current`
   /// document. Returns null when it names no listener.
@@ -39,6 +43,7 @@ final class EpicListenerInfo {
     return EpicListenerInfo(
       id: id,
       walletHandle: readInt(json['handle'], 'handle'),
+      address: readString(json['address'], 'address'),
     );
   }
 
@@ -49,17 +54,22 @@ final class EpicListenerInfo {
   /// listeners belong to the same open wallet, and nothing else.
   final int walletHandle;
 
+  /// The address the listener is subscribed to, the one to give a sender:
+  /// `<key>@<domain>`, with `:<port>` unless the port is 443.
+  final String address;
+
   @override
   bool operator ==(Object other) =>
       other is EpicListenerInfo &&
       other.id == id &&
-      other.walletHandle == walletHandle;
+      other.walletHandle == walletHandle &&
+      other.address == address;
 
   @override
-  int get hashCode => Object.hash(id, walletHandle);
+  int get hashCode => Object.hash(id, walletHandle, address);
 
   @override
-  String toString() => 'EpicListenerInfo(id: $id)';
+  String toString() => 'EpicListenerInfo(id: $id, address: $address)';
 }
 
 /// The outcome of stopping a listener.
@@ -75,9 +85,11 @@ final class EpicListenerStop {
     );
   }
 
-  /// True once the listener is gone. False when it is still stopping: its
-  /// connection to the relay can take up to a minute to end. It stays
-  /// registered then, and stopping it again waits again.
+  /// True once the listener is gone. False when it is still stopping: it
+  /// gives up a connection it is still setting up after half a minute at
+  /// most, and it finishes the slate it is working on first, which can
+  /// take minutes while it waits for a transaction to show in the node's
+  /// pool. It stays registered then, and stopping it again waits again.
   final bool stopped;
 
   /// Why the listener ended, when it ended on its own and not because it

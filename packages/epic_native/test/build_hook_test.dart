@@ -83,8 +83,7 @@ void main() {
     final configFile = File.fromUri(library!.resolve('../dnix.json'));
     final config =
         jsonDecode(configFile.readAsStringSync()) as Map<String, Object?>;
-    config['repository'] =
-        'http://127.0.0.1:${server.port}/epic_native';
+    config['repository'] = 'http://127.0.0.1:${server.port}/epic_native';
     File.fromUri(root.uri.resolve('dnix.json'))
         .writeAsStringSync(jsonEncode(config));
     final lock = DnixLock.write(root.uri, {

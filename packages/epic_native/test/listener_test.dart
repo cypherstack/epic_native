@@ -1,86 +1,253 @@
-// There is one Epicbox listener per process, and dart test runs the test
-// files of a package in one process. Every test that starts a listener, or
-// that depends on none running, is in this file, where they take turns.
+// Sends over Epicbox and the life of a wallet's Epicbox listener, against a
+// stand-in server in this process.
 library;
 
 import 'dart:io';
 
 import 'package:epic_native/epic_native.dart';
 import 'package:epic_native/testing.dart';
-import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
-import 'support.dart';
+import 'chain_support.dart';
 
-final BigInt epic = BigInt.from(1000000000);
+Future<bool> _waitForStatus(int listenerId, EpicListenerStatus status) =>
+    waitUntil(
+      () => EpicWalletClient.listenerStatus(listenerId) == status,
+      timeout: const Duration(seconds: 20),
+    );
 
-Future<EpicWalletClient> _wallet(Directory root, String id) async {
-  final dir = Directory(p.join(root.path, id))..createSync();
-  final client = await EpicTestChain.createWallet(
-    chainDir: p.join(root.path, 'chain'),
-    walletDir: dir.path,
-    clientId: id,
-    password: 'pw',
-  );
-  addTearDown(client.close);
-  return client;
+/// A port that takes connections and closes them at once.
+Future<int> _closingPort() async {
+  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  server.listen((socket) => socket.destroy());
+  addTearDown(server.close);
+  return server.port;
 }
 
-Future<bool> _waitForStatus(
-  int listenerId,
-  EpicListenerStatus status, {
-  Duration timeout = const Duration(seconds: 90),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    if (EpicWalletClient.listenerStatus(listenerId) == status) return true;
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-  }
-  return false;
-}
+const _stopped = EpicListenerStop(stopped: true, error: null);
 
 void main() {
-  test('a send to an Epicbox address needs a listener', () async {
-    final root = await makeTempDir('epic_listener_');
-    Directory(p.join(root.path, 'chain')).createSync();
-    final alice = await _wallet(root, 'alice');
-    final bob = await _wallet(root, 'bob');
-    await EpicTestChain.mineBlocks(alice, 5);
-    await alice.getBalance(minimumConfirmations: 1);
-    expect(EpicWalletClient.currentListener(), isNull);
+  test('a send over Epicbox between two listening wallets', () async {
+    final w = await setUpWallets();
+    await balanceOf(w.alice);
+    final box = await EpicboxStandIn.start();
+    final aliceKey = (await w.alice.getAddress()).publicKey;
+    final bobKey = (await w.bob.getAddress()).publicKey;
 
+    // Each wallet has a listener of its own, and the start returns once it
+    // is subscribed.
+    expect(w.alice.currentListener(), isNull);
+    final aliceListener = await w.alice.startListener(
+      epicboxServer: box.server,
+    );
+    final bobListener = await w.bob.startListener(epicboxServer: box.server);
+    expect(aliceListener.walletHandle, w.alice.nativeHandle);
+    expect(aliceListener.address, box.addressOf(aliceKey));
+    expect(bobListener.address, box.addressOf(bobKey));
+    expect(aliceListener.id, isNot(bobListener.id));
+    expect(w.alice.currentListener(), aliceListener);
+    expect(w.bob.currentListener(), bobListener);
+    expect(
+      EpicWalletClient.listenerStatus(aliceListener.id),
+      EpicListenerStatus.running,
+    );
+    // A listener says what it is once, then subscribes.
+    expect(box.requests, [
+      'ClientDetails 4.0.0 listener 3.0.0',
+      'Subscribe $aliceKey',
+      'ClientDetails 4.0.0 listener 3.0.0',
+      'Subscribe $bobKey',
+    ]);
+
+    final sent = await w.alice.send(
+      sendOf(epic, message: 'over epicbox'),
+      address: box.addressOf(bobKey),
+      epicboxServer: box.server,
+    );
+    final id = sent.slateId;
+    expect(sent.amount, epic);
+    expect(sent.fee, fee);
+    expect(sent.commitId, hasLength(66));
+    // What comes back is the slate as it was posted, with the sender's
+    // part only.
+    expect(jsonObject(sent.slateJson)['id'], id);
+    expect(jsonObject(sent.slateJson)['participant_data'], hasLength(1));
+
+    // Bob's listener confirms the slate, then Alice's confirms his answer,
+    // which it does after it has finalized and posted the transaction.
+    expect(
+      await waitUntil(() => box.count('Made') >= 2),
+      isTrue,
+      reason: '${box.requests}',
+    );
+    expect(box.requests.where((r) => r.startsWith('PostSlate')), [
+      'PostSlate ${box.addressOf(aliceKey)} ${box.addressOf(bobKey)}',
+      'PostSlate ${box.addressOf(bobKey)} ${box.addressOf(aliceKey)}',
+    ]);
+    expect(box.requests.where((r) => r.startsWith('Made')), [
+      'Made $bobKey 1',
+      'Made $aliceKey 2',
+    ]);
+    expect(box.pending, 0);
+
+    // The listeners are done with the node. On the test chain a wallet asks
+    // its node one thing at a time, so they stop before anything else does.
+    for (final listener in [aliceListener, bobListener]) {
+      expect(await EpicWalletClient.stopListener(listener.id), _stopped);
+    }
+    expect(w.alice.currentListener(), isNull);
+
+    // Each side has the other's address, and Alice's entry says the
+    // transaction was seen in the node's pool.
+    final pooled = await entryFor(w.alice, id);
+    expect(pooled.type, EpicTxType.txSentMempool);
+    expect(pooled.type.isSent, isTrue);
+    expect(pooled.address, box.addressOf(bobKey));
+    expect(pooled.messages!.first.message, 'over epicbox');
+    final incoming = await entryFor(w.bob, id);
+    expect(incoming.type, EpicTxType.txReceived);
+    expect(incoming.address, box.addressOf(aliceKey));
+
+    // The post mined height 6.
+    expect(await EpicTestChain.mineBlocks(w.alice, 1), 7);
+    final a = await entryFor(w.alice, id, refresh: true);
+    expect(a.type, EpicTxType.txSent);
+    expect(a.confirmed, isTrue);
+    final r = await entryFor(w.bob, id, refresh: true);
+    expect(r.confirmed, isTrue);
+    expect(r.kernelExcess, a.kernelExcess);
+    expect((await balanceOf(w.bob, refresh: false)).spendable, epic);
+    expect(
+      (await balanceOf(w.alice, refresh: false)).amountLocked,
+      BigInt.zero,
+    );
+  });
+
+  test('a slate waits on the server for its listener', () async {
+    final w = await setUpWallets();
+    await balanceOf(w.alice);
+    final box = await EpicboxStandIn.start();
+    final bobKey = (await w.bob.getAddress()).publicKey;
+
+    // A send needs no listener of its own.
+    final sent = await w.alice.send(
+      sendOf(epic),
+      address: box.addressOf(bobKey),
+      epicboxServer: box.server,
+    );
+    expect(box.pending, 1);
+    // The inputs are locked for the address the slate went to.
+    final created = await entryFor(w.alice, sent.slateId);
+    expect(created.type, EpicTxType.txSentCreated);
+    expect(created.address, box.addressOf(bobKey));
+    expect((await balanceOf(w.alice, refresh: false)).amountLocked, reward);
+    expect(
+      (await w.bob.getTransactions(refreshFromNode: false)).transactions,
+      isEmpty,
+    );
+
+    final listener = await w.bob.startListener(epicboxServer: box.server);
+    expect(await waitUntil(() => box.count('Made') >= 1), isTrue);
+    expect(await EpicWalletClient.stopListener(listener.id), _stopped);
+    expect((await entryFor(w.bob, sent.slateId)).type, EpicTxType.txReceived);
+    // Bob's answer now waits for Alice.
+    expect(box.pending, 1);
+
+    // Until it is finalized the send can be cancelled.
+    await w.alice.cancelTransaction(slateId: sent.slateId);
+    expect(
+      (await balanceOf(w.alice, refresh: false)).amountLocked,
+      BigInt.zero,
+    );
+  });
+
+  test('a failed send over Epicbox locks nothing', () async {
+    final w = await setUpWallets();
+    final before = await balanceOf(w.alice);
+    final logged = (await w.alice.getTransactions(refreshFromNode: false))
+        .transactions
+        .length;
+    final bobKey = (await w.bob.getAddress()).publicKey;
+    Future<void> unchanged(String what) async {
+      expect(
+        (await w.alice.getTransactions(refreshFromNode: false)).transactions,
+        hasLength(logged),
+        reason: what,
+      );
+      final after = await balanceOf(w.alice, refresh: false);
+      expect(after.amountLocked, BigInt.zero, reason: what);
+      expect(after.spendable, before.spendable, reason: what);
+    }
+
+    // A server that refuses the slate.
+    final box = await EpicboxStandIn.start();
+    box.refusePosts = true;
     await expectLater(
-      alice.send(
-        EpicSendArgs(amount: epic, minimumConfirmations: 1),
-        address: (await bob.getAddress()).epicboxAddress,
+      w.alice.send(
+        sendOf(epic),
+        address: box.addressOf(bobKey),
+        epicboxServer: box.server,
       ),
       throwsA(
         isA<EpicHttpException>().having(
           (e) => e.message,
           'message',
-          contains('EPICBOX is not started'),
+          allOf(contains('refused the slate'), contains('not today')),
         ),
       ),
     );
-    final balance = await alice.getBalance(
-      refreshFromNode: false,
-      minimumConfirmations: 1,
+    await unchanged('refused');
+
+    // A server that cannot be reached.
+    final port = await _closingPort();
+    final closed = EpicboxServer(
+      domain: '127.0.0.1',
+      port: port,
+      secure: false,
     );
-    expect(balance.amountLocked, BigInt.zero);
+    await expectLater(
+      w.alice.send(
+        sendOf(epic),
+        address: closed.addressOf(bobKey),
+        epicboxServer: closed,
+      ),
+      throwsA(
+        isA<EpicHttpException>().having(
+          (e) => e.message,
+          'message',
+          contains('ws://127.0.0.1:$port'),
+        ),
+      ),
+    );
+    await unchanged('unreachable');
+
+    // The server is a host name, without a scheme.
+    await expectLater(
+      w.alice.send(
+        sendOf(epic),
+        address: box.addressOf(bobKey),
+        epicboxServer: EpicboxServer(
+          domain: 'ws://127.0.0.1',
+          port: box.port,
+          secure: false,
+        ),
+      ),
+      throwsA(isA<EpicInvalidArgumentException>()),
+    );
+    await unchanged('arguments');
   });
 
-  test('a relay that drops the connection fails the start', () async {
-    // A port that takes connections and closes them at once.
-    final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    relay.listen((socket) => socket.destroy());
-    addTearDown(relay.close);
-
-    final root = await makeTempDir('epic_listener_');
-    Directory(p.join(root.path, 'chain')).createSync();
-    final alice = await _wallet(root, 'alice');
+  test('a server that drops the connection fails the start', () async {
+    final w = await setUpWallets(blocks: 0);
+    final port = await _closingPort();
+    final closed = EpicboxServer(
+      domain: '127.0.0.1',
+      port: port,
+      secure: false,
+    );
 
     await expectLater(
-      alice.startListener(epicboxDomain: '127.0.0.1', epicboxPort: relay.port),
+      w.alice.startListener(epicboxServer: closed),
       throwsA(
         isA<EpicHttpException>()
             .having(
@@ -88,7 +255,7 @@ void main() {
               'message',
               allOf(
                 contains('ended while starting'),
-                contains('127.0.0.1:${relay.port}'),
+                contains('ws://127.0.0.1:$port'),
               ),
             )
             .having((e) => e.details?['stopped'], 'stopped', isTrue)
@@ -99,95 +266,108 @@ void main() {
             ),
       ),
     );
-    // The failed listener was stopped, so the slot is free.
-    expect(EpicWalletClient.currentListener(), isNull);
+    // The failed listener was stopped, so the wallet has none.
+    expect(w.alice.currentListener(), isNull);
+    expect(w.bob.currentListener(), isNull);
     // The wallet is as usable as before.
-    expect((await alice.getAddress()).publicKey, hasLength(52));
+    expect((await w.alice.getAddress()).publicKey, hasLength(52));
+
+    // The server is a host name, without a scheme.
+    await expectLater(
+      w.alice.startListener(
+        epicboxServer: EpicboxServer(domain: 'wss://box.example'),
+      ),
+      throwsA(isA<EpicInvalidArgumentException>()),
+    );
   });
 
-  test('a running listener holds the slot and its wallet', () async {
-    // A relay that takes the connection and says nothing.
-    final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final held = <Socket>[];
-    var letGo = false;
-    relay.listen((socket) {
-      if (letGo) {
-        socket.destroy();
-      } else {
-        held.add(socket);
-      }
-    });
-    addTearDown(() async {
-      for (final socket in held) {
-        socket.destroy();
-      }
-      await relay.close();
-    });
-
-    final root = await makeTempDir('epic_listener_');
-    Directory(p.join(root.path, 'chain')).createSync();
-    final alice = await _wallet(root, 'alice');
-    final bob = await _wallet(root, 'bob');
-
-    final listener = await alice.startListener(
-      epicboxDomain: '127.0.0.1',
-      epicboxPort: relay.port,
-      settleTime: const Duration(milliseconds: 500),
+  test('a server that never answers fails the start in time', () async {
+    // It takes the connection and never sends its challenge.
+    final silent = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final held = <WebSocket>[];
+    silent.listen(
+      (request) async => held.add(await WebSocketTransformer.upgrade(request)),
     );
-    expect(listener.walletHandle, alice.nativeHandle);
-    expect(EpicWalletClient.currentListener(), listener);
+    addTearDown(() => silent.close(force: true));
+    final w = await setUpWallets(blocks: 0);
+
+    await expectLater(
+      w.alice.startListener(
+        epicboxServer: EpicboxServer(
+          domain: '127.0.0.1',
+          port: silent.port,
+          secure: false,
+        ),
+        startTimeout: const Duration(seconds: 2),
+      ),
+      throwsA(
+        isA<EpicHttpException>()
+            .having(
+              (e) => e.message,
+              'message',
+              contains('did not start within 2000 ms'),
+            )
+            .having((e) => e.details?['stopped'], 'stopped', isTrue),
+      ),
+    );
+    expect(held, hasLength(1));
+    // The listener that did not start was stopped, so the wallet has none.
+    expect(w.alice.currentListener(), isNull);
+  });
+
+  test('a listener is its wallet\'s only one and ends with it', () async {
+    final w = await setUpWallets(blocks: 0);
+    final box = await EpicboxStandIn.start();
+    var listener = await w.alice.startListener(epicboxServer: box.server);
+
+    // One listener per wallet: a second start names the first.
+    await expectLater(
+      w.alice.startListener(epicboxServer: box.server),
+      throwsA(
+        isA<EpicWalletBusyException>().having(
+          (e) => e.listenerId,
+          'listenerId',
+          listener.id,
+        ),
+      ),
+    );
+    // Another wallet's listener is its own affair.
+    final bobs = await w.bob.startListener(epicboxServer: box.server);
+    expect(await EpicWalletClient.stopListener(bobs.id), _stopped);
+    expect(w.bob.currentListener(), isNull);
     expect(
       EpicWalletClient.listenerStatus(listener.id),
       EpicListenerStatus.running,
     );
 
-    // The one slot is taken, whichever wallet asks.
-    for (final wallet in [alice, bob]) {
-      await expectLater(
-        wallet.startListener(epicboxDomain: '127.0.0.1', epicboxPort: relay.port),
-        throwsA(
-          isA<EpicWalletBusyException>().having(
-            (e) => e.listenerId,
-            'listenerId',
-            listener.id,
-          ),
-        ),
-      );
-    }
-    expect(EpicWalletClient.currentListener(), listener);
-
-    // Closing the wallet cancels the listener. It goes when its connection
-    // to the relay ends, and holds the wallet's directory until then.
-    final aliceDir = alice.walletDir;
-    await alice.close();
+    // Stopped and started again.
+    expect(await EpicWalletClient.stopListener(listener.id), _stopped);
     expect(
       EpicWalletClient.listenerStatus(listener.id),
-      EpicListenerStatus.stopping,
+      EpicListenerStatus.exited,
     );
-    await expectLater(
-      bob.startListener(epicboxDomain: '127.0.0.1', epicboxPort: relay.port),
-      throwsA(isA<EpicWalletBusyException>()),
-    );
+    listener = await w.alice.startListener(epicboxServer: box.server);
+    expect(w.alice.currentListener(), listener);
+
+    // The listener holds the wallet: it cannot be deleted from under it.
+    final aliceDir = w.alice.walletDir;
     await expectLater(
       EpicWalletClient.delete(walletDir: aliceDir),
       throwsA(isA<EpicWalletBusyException>()),
     );
 
-    // The relay lets go: the listener ends, and stopping it reports that
-    // it ended because it was cancelled.
-    letGo = true;
-    for (final socket in held) {
-      socket.destroy();
-    }
-    held.clear();
-    expect(await _waitForStatus(listener.id, EpicListenerStatus.exited), isTrue);
-    final stop = await EpicWalletClient.stopListener(listener.id);
-    expect(stop.stopped, isTrue);
-    expect(stop.error, isNull);
-    expect(EpicWalletClient.currentListener(), isNull);
+    // Closing the wallet stops the listener, which ends within its next
+    // look at the connection.
+    await w.alice.close();
+    expect(
+      await _waitForStatus(listener.id, EpicListenerStatus.exited),
+      isTrue,
+    );
+    expect(await EpicWalletClient.stopListener(listener.id), _stopped);
 
     // With the listener gone the directory is free again.
-    final again = await _wallet(root, 'alice');
+    final again = await w.another('alice');
     expect(again.isClosed, isFalse);
+    expect(again.currentListener(), isNull);
   });
 }

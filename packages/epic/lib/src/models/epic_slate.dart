@@ -3,8 +3,8 @@ import '../internal/json_helpers.dart';
 /// A slate as a wallet hands it out after a step of a send. Amounts are in
 /// base units.
 ///
-/// [slateJson] is not for another wallet as it is. Encode it as a Slatepack
-/// with `encodeSlatepack` and give the other party that.
+/// [slateJson] is what the other wallet takes: EPIC wallets exchange slates
+/// as this JSON.
 final class EpicSlate {
   /// Creates a slate result.
   const EpicSlate({
@@ -39,6 +39,8 @@ final class EpicSlate {
 
   /// The commitment of the first output in the slate's transaction, as 66
   /// hex characters, or null when the transaction has no output yet.
+  /// Outputs are kept in the order of their commitments, so once both
+  /// sides have added theirs this can be either side's.
   final String? commitId;
 
   /// The slate as JSON.

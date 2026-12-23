@@ -62,96 +62,100 @@ void main() {
   });
 
   group('address', () {
-    late String address;
+    late EpicWalletClient wallet;
     late String publicKey;
 
+    // Every wallet of this test process is on the automated testing network,
+    // because the process holds one network at a time. The wallet stays open
+    // for the whole test, so the network is held while the address is checked.
     setUp(() async {
       final dir = await makeTempDir();
-      final wallet = await createTestWallet(dir);
-      final info = await wallet.getAddress();
-      address = info.epicboxAddress;
-      publicKey = info.publicKey;
+      wallet = await createTestWallet(dir);
+      publicKey = (await wallet.getAddress()).publicKey;
     });
 
-    test('a wallet on a test network has an x address', () {
+    test('an address is a 52 character key for an index', () async {
       expect(publicKey, hasLength(52));
-      expect(publicKey, startsWith('x'));
-      expect(address, 'epicbox://$publicKey');
+      final first = await wallet.getAddress();
+      expect(first, EpicAddressInfo(publicKey: publicKey, index: 0));
+      final second = await wallet.getAddress(index: 1);
+      expect(second.index, 1);
+      expect(second.publicKey, hasLength(52));
+      expect(second.publicKey, isNot(publicKey));
+      expect(await wallet.getAddress(index: 1), second);
+      expect(
+        first.addressOn(EpicboxServer()),
+        '$publicKey@epicbox.epiccash.com',
+      );
     });
 
-    test('accepts the Epicbox address on a test network', () async {
+    test('accepts the key alone and with the scheme', () async {
+      for (final form in [publicKey, ' $publicKey ', 'epicbox://$publicKey']) {
+        final result = await EpicWalletClient.validateAddress(
+          form,
+          EpicNetwork.automatedTesting,
+        );
+        expect(result.kind, EpicAddressKind.epicbox, reason: form);
+        // Without a server the address names epic-wallet's default one.
+        expect(result.address, '$publicKey@epicbox.epiccash.com');
+        expect(result.publicKey, publicKey);
+        expect(result.domain, 'epicbox.epiccash.com');
+        expect(result.port, isNull);
+      }
+    });
+
+    test('accepts the key with a server', () async {
       final result = await EpicWalletClient.validateAddress(
-        address,
+        '$publicKey@box.example:8443',
         EpicNetwork.automatedTesting,
       );
-      expect(result.kind, EpicAddressKind.epicbox);
-      expect(result.address, address);
+      expect(result.address, '$publicKey@box.example:8443');
       expect(result.publicKey, publicKey);
+      expect(result.domain, 'box.example');
+      expect(result.port, 8443);
+      expect(
+        result.address,
+        EpicboxServer(domain: 'box.example', port: 8443).addressOf(publicKey),
+      );
     });
 
-    test('validateAddressSync gives the same answer on this isolate', () {
+    test('validateAddressSync gives the same answer on this isolate', () async {
       final result = EpicWalletClient.validateAddressSync(
-        address,
+        publicKey,
         EpicNetwork.automatedTesting,
       );
-      expect(result.kind, EpicAddressKind.epicbox);
-      expect(result.address, address);
       expect(
-        () => EpicWalletClient.validateAddressSync(address, EpicNetwork.mainnet),
-        throwsA(isA<EpicInvalidAddressException>()),
+        result,
+        await EpicWalletClient.validateAddress(
+          publicKey,
+          EpicNetwork.automatedTesting,
+        ),
       );
       expect(
-        () => EpicWalletClient.validateAddressSync('nope', EpicNetwork.mainnet),
-        throwsA(isA<EpicInvalidAddressException>()),
-      );
-    });
-
-    test('accepts the key alone and with a relay', () async {
-      final bare = await EpicWalletClient.validateAddress(
-        ' $publicKey ',
-        EpicNetwork.floonet,
-      );
-      expect(bare.address, address);
-
-      final relayed = await EpicWalletClient.validateAddress(
-        '$address@relay.example:8443',
-        EpicNetwork.floonet,
-      );
-      expect(relayed.address, '$address@relay.example:8443');
-      expect(relayed.publicKey, publicKey);
-
-      // The default relay is not repeated.
-      final standard = await EpicWalletClient.validateAddress(
-        '$address@epicbox.epic.mw:443',
-        EpicNetwork.floonet,
-      );
-      expect(standard.address, address);
-    });
-
-    test('rejects a test network address on mainnet', () {
-      expect(
-        EpicWalletClient.validateAddress(address, EpicNetwork.mainnet),
+        () => EpicWalletClient.validateAddressSync(
+          'nope',
+          EpicNetwork.automatedTesting,
+        ),
         throwsA(isA<EpicInvalidAddressException>()),
       );
     });
 
-    test('rejects a mainnet address on a test network', () async {
-      final dir = await makeTempDir();
-      final wallet = await createTestWallet(dir, network: EpicNetwork.mainnet);
-      final mainnet = await wallet.getAddress();
-      expect(mainnet.publicKey, startsWith('q'));
-      final ok = await EpicWalletClient.validateAddress(
-        mainnet.epicboxAddress,
-        EpicNetwork.mainnet,
-      );
-      expect(ok.kind, EpicAddressKind.epicbox);
-      expect(
-        EpicWalletClient.validateAddress(mainnet.epicboxAddress, EpicNetwork.floonet),
-        throwsA(isA<EpicInvalidAddressException>()),
-      );
+    test('an Epicbox address of another network is not checked', () {
+      for (final other in [EpicNetwork.mainnet, EpicNetwork.floonet]) {
+        expect(
+          EpicWalletClient.validateAddress(publicKey, other),
+          throwsA(isA<EpicNotSupportedException>()),
+          reason: other.name,
+        );
+        expect(
+          () => EpicWalletClient.validateAddressSync(publicKey, other),
+          throwsA(isA<EpicNotSupportedException>()),
+          reason: other.name,
+        );
+      }
     });
 
-    test('accepts an http URL', () async {
+    test('accepts an http URL for every network', () async {
       final result = await EpicWalletClient.validateAddress(
         'https://wallet.example.com:3415/',
         EpicNetwork.mainnet,
@@ -159,10 +163,12 @@ void main() {
       expect(result.kind, EpicAddressKind.http);
       expect(result.address, 'https://wallet.example.com:3415');
       expect(result.publicKey, isNull);
+      expect(result.domain, isNull);
+      expect(result.port, isNull);
 
       final foreign = await EpicWalletClient.validateAddress(
         'http://10.0.0.2:3415/v2/foreign',
-        EpicNetwork.mainnet,
+        EpicNetwork.floonet,
       );
       expect(foreign.address, 'http://10.0.0.2:3415');
     });
@@ -174,9 +180,12 @@ void main() {
         'epicbox://',
         'epicbox://tooshort',
         'ftp://example.com',
+        '$publicKey@box.example:',
+        '$publicKey@box.example:65536',
+        '$publicKey@box.example:port',
       ]) {
         expect(
-          EpicWalletClient.validateAddress(bad, EpicNetwork.mainnet),
+          EpicWalletClient.validateAddress(bad, EpicNetwork.automatedTesting),
           throwsA(isA<EpicInvalidAddressException>()),
           reason: bad,
         );

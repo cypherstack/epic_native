@@ -1,7 +1,7 @@
 import '../models/epic_scan_result.dart';
 import 'epic_wallet_api.dart';
 
-/// Something that happened to a [EpicWalletApi]. Listen with
+/// Something that happened to an [EpicWalletApi]. Listen with
 /// [EpicWalletApi.events].
 sealed class EpicWalletEvent {
   const EpicWalletEvent();

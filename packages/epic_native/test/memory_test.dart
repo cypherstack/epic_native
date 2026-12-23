@@ -1,9 +1,9 @@
 import 'dart:ffi';
 
-import 'package:ffi/ffi.dart';
 import 'package:epic_native/epic_native.dart';
 import 'package:epic_native/src/ffi/bindings.g.dart' as bindings;
 import 'package:epic_native/src/ffi/memory.dart';
+import 'package:ffi/ffi.dart';
 import 'package:test/test.dart';
 
 /// Hands out malloc memory and records what each block held when it was

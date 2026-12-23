@@ -12,18 +12,13 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 const _header = 'packages/epic_native/rust/include/epic_ffi.h';
-const _bindings =
-    'packages/epic_native/lib/src/ffi/bindings.g.dart';
+const _bindings = 'packages/epic_native/lib/src/ffi/bindings.g.dart';
 
 Future<void> main(List<String> args) async {
   final check = args.contains('--check');
   final root = _repoRoot();
   final rust = p.join(root, 'packages', 'epic_native', 'rust');
-  final epicNative = p.join(
-    root,
-    'packages',
-    'epic_native',
-  );
+  final epicNative = p.join(root, 'packages', 'epic_native');
 
   // build.rs only refreshes the committed header when asked, so a plain
   // cargo build never rewrites a checkout; tests/header_test.rs compares
@@ -34,12 +29,7 @@ Future<void> main(List<String> args) async {
     rust,
     environment: {'EPIC_FFI_WRITE_HEADER': '1'},
   );
-  await _run('dart', [
-    'run',
-    'ffigen',
-    '--config',
-    'ffigen.yaml',
-  ], epicNative);
+  await _run('dart', ['run', 'ffigen', '--config', 'ffigen.yaml'], epicNative);
   await _run('dart', ['format', p.join(root, _bindings)], root);
 
   if (check) {
@@ -62,8 +52,7 @@ Future<void> main(List<String> args) async {
 String _repoRoot() {
   var dir = Directory.current;
   while (!File(p.join(dir.path, 'pubspec.yaml')).existsSync() ||
-      !Directory(p.join(dir.path, 'packages', 'epic'))
-          .existsSync()) {
+      !Directory(p.join(dir.path, 'packages', 'epic')).existsSync()) {
     final parent = dir.parent;
     if (parent.path == dir.path) {
       stderr.writeln('run from inside the epic repository');

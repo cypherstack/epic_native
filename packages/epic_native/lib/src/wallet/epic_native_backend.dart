@@ -2,7 +2,7 @@ import 'package:epic_native/epic.dart';
 
 import 'epic_wallet_client.dart';
 
-/// The native backend as a [EpicWalletBackend]. Every method calls the
+/// The native backend as an [EpicWalletBackend]. Every method calls the
 /// static member of the same name on [EpicWalletClient], so the two are
 /// interchangeable; take this one where code should not depend on the
 /// backend.
@@ -61,21 +61,6 @@ final class EpicNativeBackend implements EpicWalletBackend {
   @override
   Future<void> delete({required String walletDir}) =>
       EpicWalletClient.delete(walletDir: walletDir);
-
-  @override
-  Future<EpicSlatepack> encodeSlatepackWithoutWallet(
-    String slateJson,
-    EpicNetwork network,
-  ) => EpicWalletClient.encodeSlatepackWithoutWallet(slateJson, network);
-
-  @override
-  Future<EpicSlatepackInfo> decodeSlatepackWithoutWallet(
-    String armored,
-    EpicNetwork network,
-  ) => EpicWalletClient.decodeSlatepackWithoutWallet(armored, network);
-
-  @override
-  EpicListenerInfo? currentListener() => EpicWalletClient.currentListener();
 
   @override
   EpicListenerStatus listenerStatus(int listenerId) =>

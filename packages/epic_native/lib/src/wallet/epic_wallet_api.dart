@@ -9,15 +9,15 @@ import '../models/epic_network.dart';
 import '../models/epic_scan_result.dart';
 import '../models/epic_send_args.dart';
 import '../models/epic_slate.dart';
-import '../models/epic_slatepack.dart';
 import '../models/epic_tx_list.dart';
 import '../models/epic_wallet_config.dart';
+import '../models/epicbox_server.dart';
 import 'epic_wallet_backend.dart';
 import 'epic_wallet_event.dart';
 
 /// One open EPIC wallet, whatever backend runs it.
 ///
-/// Get one from a [EpicWalletBackend]: `create` or `open`.
+/// Get one from an [EpicWalletBackend]: `create` or `open`.
 /// epic_native's `EpicWalletClient` is the implementation over
 /// the native library, and the documentation here describes its behaviour,
 /// which every backend should match. Code written against this interface
@@ -37,7 +37,7 @@ import 'epic_wallet_event.dart';
 ///   returned future. The one bad argument found later is a string with
 ///   U+0000: it is rejected where it is converted, inside the operation, so
 ///   its [ArgumentError] arrives through the future.
-/// - Everything the wallet library reports arrives as a [EpicException]
+/// - Everything the wallet library reports arrives as an [EpicException]
 ///   through the returned future.
 /// - Library output that does not have the documented shape surfaces as a
 ///   [FormatException], also through the returned future. It means a
@@ -45,18 +45,18 @@ import 'epic_wallet_event.dart';
 ///
 /// While the network is turned off ([EpicWalletConfig.networkEnabled], or
 /// [updateNetwork] with `networkEnabled: false`), every operation that
-/// would contact the node, another wallet or the Epicbox relay fails at once
-/// with a [EpicNodeException] whose `details['reason']` is
+/// would contact the node, another wallet or an Epicbox server fails at
+/// once with an [EpicNodeException] whose `details['reason']` is
 /// `network_disabled`, and no connection is opened. That covers
-/// [getChainHeight], [scan], [estimateFee], [initSend], [send], [receive],
-/// [finalize], [cancelTransaction] and [startListener], and [getBalance]
-/// and [getTransactions] with `refreshFromNode`. The rest work from the
-/// wallet's own data.
+/// [getChainHeight], [scan], [estimateFee], [initSend], [send], [finalize],
+/// [cancelTransaction] and [startListener], and [getBalance] and
+/// [getTransactions] with `refreshFromNode`. The rest, [receive] among
+/// them, work from the wallet's own data.
 ///
-/// A process should hold wallets of one network at a time. The wallet
-/// library keeps the network in process-wide state for the threads it
-/// starts itself, which the Epicbox listener and the sends to another wallet
-/// use, and the wallet opened last sets it.
+/// A process holds wallets of one network at a time. The wallet library
+/// keeps the network in one value per process, so while a wallet is open,
+/// creating or opening one of another network throws
+/// [EpicNotSupportedException].
 ///
 /// Call [close] when you are done.
 abstract interface class EpicWalletApi {
@@ -74,8 +74,13 @@ abstract interface class EpicWalletApi {
   /// when closing the wallet in [close] failed.
   Stream<EpicWalletEvent> get events;
 
-  /// The wallet's Epicbox address, the one to give a sender.
-  Future<EpicAddressInfo> getAddress();
+  /// The wallet's Epicbox address at derivation [index].
+  ///
+  /// The address to give a sender is its public key on the server the
+  /// wallet listens on: [EpicAddressInfo.addressOn], or the `address` of
+  /// the listener. A listener subscribes to index 0. Throws [ArgumentError]
+  /// for an [index] that is not between 0 and 4294967295.
+  Future<EpicAddressInfo> getAddress({int index = 0});
 
   /// The tip of the chain according to the wallet's node.
   Future<EpicChainTip> getChainHeight();
@@ -132,8 +137,8 @@ abstract interface class EpicWalletApi {
   /// documentation describes; [nodeUrl] is still checked.
   ///
   /// Like every operation it runs in the queue, so it starts only after the
-  /// operations before it. A running Epicbox listener keeps the node it was
-  /// started with; stop and start it to move it.
+  /// operations before it. A running Epicbox listener posts to the node the
+  /// wallet has when a slate arrives.
   Future<void> updateNetwork({
     required String nodeUrl,
     required String? apiSecret,
@@ -167,33 +172,44 @@ abstract interface class EpicWalletApi {
   /// Starts a send that is completed by passing slates: builds the first
   /// slate, locks its inputs and records the transaction.
   ///
-  /// Encode the result with [encodeSlatepack] and give it to the recipient,
-  /// who answers with a Slatepack for [finalize]. Until then the inputs
-  /// stay locked; [cancelTransaction] releases them.
+  /// Give the result's `slateJson` to the recipient, who answers with the
+  /// slate for [finalize]. Until then the inputs stay locked;
+  /// [cancelTransaction] releases them.
   ///
   /// Throws [EpicInsufficientFundsException] when the funds do not cover
   /// the amount and the fee.
   Future<EpicSlate> initSend(EpicSendArgs args);
 
-  /// Sends to [address] and completes the transaction in this one call:
-  /// the slate goes to the other wallet, its answer is checked, and the
-  /// transaction is finalized and posted to the node.
+  /// Sends to [address], which is an `http://` or `https://` URL of a
+  /// listening wallet or an Epicbox address.
   ///
-  /// [address] is an `http://` or `https://` URL of a listening wallet, or
-  /// an Epicbox address. An Epicbox send goes through this process's Epicbox
-  /// listener, so start one with [startListener] first, and it waits for
-  /// the other wallet to be online.
+  /// To a URL the transaction is completed in this one call: the slate
+  /// goes to the other wallet, its answer is checked, and the transaction
+  /// is finalized and posted to the node. The result is the finalized
+  /// slate.
+  ///
+  /// To an Epicbox address the call posts the slate to [epicboxServer] (the
+  /// public server when null), locks its inputs and returns the slate as
+  /// it was posted. The other wallet's answer arrives at this wallet's
+  /// listener, which finalizes it and posts the transaction, so a listener
+  /// on the same server has to run for the send to complete: start one
+  /// with [startListener]. Until the answer has come the send can be
+  /// cancelled with [cancelTransaction].
   ///
   /// Throws [EpicInvalidAddressException] for an address of neither kind
-  /// and [EpicHttpException] when the other wallet cannot be reached or
-  /// does not complete the exchange; nothing is locked then.
-  Future<EpicSlate> send(EpicSendArgs args, {required String address});
+  /// and [EpicHttpException] when the other wallet or the Epicbox server
+  /// cannot be reached or refuses the slate; nothing is locked then.
+  Future<EpicSlate> send(
+    EpicSendArgs args, {
+    required String address,
+    EpicboxServer? epicboxServer,
+  });
 
   /// Receives a sender's slate: adds this wallet's output and signature and
   /// records the incoming transaction.
   ///
-  /// [slateJson] is the `slateJson` of a decoded Slatepack. Encode the
-  /// result with [encodeSlatepack] and give it back to the sender.
+  /// [slateJson] is the slate the sender handed over. Give the result's
+  /// `slateJson` back to the sender. Nothing contacts the node.
   ///
   /// Throws [EpicSlateException] for JSON that is not a slate and
   /// [EpicTransactionException] for a slate this wallet received before.
@@ -202,7 +218,7 @@ abstract interface class EpicWalletApi {
   /// Finalizes a send with the recipient's answer and posts the
   /// transaction to the node.
   ///
-  /// [slateJson] is the `slateJson` of the recipient's decoded Slatepack.
+  /// [slateJson] is the slate the recipient handed back.
   /// A transaction the node does not take is still finalized in the
   /// wallet: the call succeeds with `posted` false.
   ///
@@ -220,45 +236,34 @@ abstract interface class EpicWalletApi {
   /// cancelled. Throws [ArgumentError] for a negative [txId].
   Future<void> cancelTransaction({int? txId, String? slateId});
 
-  /// Encodes slate JSON as a Slatepack.
+  /// Starts this wallet's Epicbox listener on [epicboxServer] (the public
+  /// server when null) and returns once it is subscribed to the wallet's
+  /// address.
   ///
-  /// Without a [recipient] the Slatepack is plain: anyone who has it can
-  /// read it. With one it is encrypted to that key and signed with this
-  /// wallet's; [recipient] is the other wallet's Slatepack key as 64 hex
-  /// characters, such as the `sender` of a Slatepack decoded from it. What
-  /// follows an `@` in it is ignored.
+  /// While it runs the wallet receives what is sent to its address there,
+  /// and the answers to its own sends are finalized and posted.
   ///
-  /// Throws [EpicSlateException] for JSON that is not a slate and
-  /// [EpicInvalidAddressException] for a [recipient] that is not a key.
-  Future<EpicSlatepack> encodeSlatepack(String slateJson, {String? recipient});
+  /// A wallet has one listener. One that has ended is replaced; while
+  /// another is alive this throws [EpicWalletBusyException] with its
+  /// `listenerId`, and [EpicWalletBackend.stopListener] has to stop that
+  /// one first.
+  ///
+  /// Throws [EpicHttpException] with the reason when the listener ends
+  /// before it is subscribed, as it does when the server cannot be reached,
+  /// or is not subscribed in time. A listener does not reconnect: it ends
+  /// when its connection does, so check
+  /// [EpicWalletBackend.listenerStatus] from time to time and start again
+  /// when it has exited.
+  ///
+  /// Closing the wallet stops its listener.
+  Future<EpicListenerInfo> startListener({EpicboxServer? epicboxServer});
 
-  /// Decodes a Slatepack, decrypting it with this wallet's key if it is
-  /// encrypted.
+  /// This wallet's Epicbox listener, or null when it has none.
   ///
-  /// Throws [EpicSlateException] for text that is not a Slatepack and for
-  /// one encrypted between two other wallets.
-  Future<EpicSlatepackInfo> decodeSlatepack(String armored);
-
-  /// Starts the Epicbox listener for this wallet and returns once it runs.
-  ///
-  /// While it runs the wallet receives what is sent to its Epicbox address,
-  /// and [send] can reach other Epicbox addresses. [epicboxDomain] and [epicboxPort]
-  /// name the relay; leave them null for `epicbox.epic.mw` and 443.
-  ///
-  /// There is one listener per process. A listener that has ended is
-  /// replaced; while another is alive this throws
-  /// [EpicWalletBusyException] with its `listenerId`, and
-  /// [EpicWalletBackend.stopListener] has to stop that one first.
-  ///
-  /// The listener counts as running once it has stayed up for a short
-  /// while. A relay that refuses the connection ends it at once, and this
-  /// throws [EpicHttpException] with the reason. A relay that never answers
-  /// is only noticed later: the listener reads as running until it gives
-  /// up, so check [EpicWalletBackend.listenerStatus] from time to time and
-  /// start again when it has exited.
-  ///
-  /// Closing the wallet cancels its listener.
-  Future<EpicListenerInfo> startListener({String? epicboxDomain, int? epicboxPort});
+  /// It can be one that has ended and was not stopped yet:
+  /// [EpicWalletBackend.listenerStatus] tells. A direct call that does not
+  /// wait in the queue.
+  EpicListenerInfo? currentListener();
 
   /// Closes the wallet.
   ///
@@ -278,11 +283,12 @@ abstract interface class EpicWalletApi {
   /// stays open. The wallet still refuses new calls, and calling [close]
   /// again tries step 4 again.
   ///
-  /// The wallet's Epicbox listener is cancelled and ends on its own, which
-  /// can take up to a minute when the relay does not answer. Until it has
-  /// ended it keeps the wallet directory: opening the wallet again then
-  /// throws [EpicWalletBusyException]. Without a listener the directory is
-  /// free when the returned future completes.
+  /// The wallet's Epicbox listener is told to stop and ends within a
+  /// second, unless it is still connecting, which it gives up after half a
+  /// minute at most, or in the middle of a slate, which it finishes
+  /// first. Until it has ended it keeps the wallet directory: opening the
+  /// wallet again then throws [EpicWalletBusyException]. Without a
+  /// listener the directory is free when the returned future completes.
   ///
   /// The [events] stream is closed without waiting for its listeners, so a
   /// paused listener cannot stall this future.

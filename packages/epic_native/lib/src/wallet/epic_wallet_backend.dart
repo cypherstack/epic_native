@@ -4,11 +4,10 @@ import '../models/epic_listener.dart';
 import '../models/epic_mnemonic_validation.dart';
 import '../models/epic_network.dart';
 import '../models/epic_node_info.dart';
-import '../models/epic_slatepack.dart';
 import '../models/epic_wallet_config.dart';
 import 'epic_wallet_api.dart';
 
-/// The operations of a EPIC backend that need no open wallet, and the way
+/// The operations of an EPIC backend that need no open wallet, and the way
 /// to get one: [create] and [open].
 ///
 /// A backend package provides the implementation, such as
@@ -30,9 +29,13 @@ abstract interface class EpicWalletBackend {
   /// Checks [address] for [network].
   ///
   /// Accepts an Epicbox address (a public key, with or without `epicbox://`
-  /// and with or without `@` and a relay) and an `http(s)` URL. Throws
-  /// [EpicInvalidAddressException] for anything else, including an Epicbox
-  /// address of the other network.
+  /// and with or without `@` and a server) and an `http(s)` URL. Throws
+  /// [EpicInvalidAddressException] for anything else, including a Floonet
+  /// address on another network and the other way round.
+  ///
+  /// The wallet library keeps one network per process, so while a wallet
+  /// is open an Epicbox address is only checked for that wallet's network:
+  /// for another one this throws [EpicNotSupportedException].
   Future<EpicAddressValidation> validateAddress(
     String address,
     EpicNetwork network,
@@ -48,7 +51,10 @@ abstract interface class EpicWalletBackend {
   /// A backend that cannot answer without waiting (one that asks a remote
   /// service, say) throws [EpicNotSupportedException] here and leaves the
   /// work to [validateAddress].
-  EpicAddressValidation validateAddressSync(String address, EpicNetwork network);
+  EpicAddressValidation validateAddressSync(
+    String address,
+    EpicNetwork network,
+  );
 
   /// Asks a node for its version and chain tip without a wallet.
   ///
@@ -72,8 +78,10 @@ abstract interface class EpicWalletBackend {
   /// [EpicWalletApi.scan].
   ///
   /// Throws [EpicWalletExistsException] if the directory already holds a
-  /// wallet, [EpicInvalidMnemonicException] for a bad phrase and
-  /// [EpicInvalidArgumentException] for a bad configuration.
+  /// wallet, [EpicInvalidMnemonicException] for a bad phrase,
+  /// [EpicInvalidArgumentException] for a bad configuration and
+  /// [EpicNotSupportedException] while a wallet of another network is open
+  /// in this process.
   ///
   /// Throws [EpicWalletBusyException] when another wallet in this process
   /// holds the directory, or one that was closed is still finishing a call.
@@ -88,8 +96,10 @@ abstract interface class EpicWalletBackend {
   /// Opens the wallet in `<config.walletDir>/wallet_data`. Nothing contacts
   /// the node.
   ///
-  /// Throws [EpicWalletNotFoundException] if there is no wallet and
-  /// [EpicInvalidPasswordException] for a wrong password.
+  /// Throws [EpicWalletNotFoundException] if there is no wallet,
+  /// [EpicInvalidPasswordException] for a wrong password and
+  /// [EpicNotSupportedException] while a wallet of another network is open
+  /// in this process.
   ///
   /// A directory can be held by one wallet per process. Throws
   /// [EpicWalletBusyException] (with `walletDir`) if it is open already, or
@@ -108,28 +118,6 @@ abstract interface class EpicWalletBackend {
   /// process, or a closed one with a call still running, holds the
   /// directory. Nothing is deleted then, and the error is never retried.
   Future<void> delete({required String walletDir});
-
-  /// Encodes slate JSON as a plain Slatepack for [network] without a
-  /// wallet. Encrypting one takes a wallet: [EpicWalletApi.encodeSlatepack].
-  Future<EpicSlatepack> encodeSlatepackWithoutWallet(
-    String slateJson,
-    EpicNetwork network,
-  );
-
-  /// Reads a plain Slatepack for [network] without a wallet.
-  ///
-  /// An encrypted Slatepack throws [EpicSlateException], because only a
-  /// wallet can decrypt it.
-  Future<EpicSlatepackInfo> decodeSlatepackWithoutWallet(
-    String armored,
-    EpicNetwork network,
-  );
-
-  /// The Epicbox listener registered in this process, or null.
-  ///
-  /// It can be one this isolate did not start, left over from before a hot
-  /// restart, and it can be one that has ended and was not stopped yet.
-  EpicListenerInfo? currentListener();
 
   /// What the listener with this id is doing. An id that names no listener
   /// reads as [EpicListenerStatus.exited].

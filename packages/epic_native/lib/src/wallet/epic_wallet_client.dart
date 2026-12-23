@@ -3,9 +3,9 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 
-import 'package:meta/meta.dart';
 import 'package:epic_native/codec.dart';
 import 'package:epic_native/epic.dart';
+import 'package:meta/meta.dart';
 
 import '../ffi/bindings.g.dart' as bindings;
 import '../ffi/memory.dart';
@@ -13,12 +13,12 @@ import 'epic_native_backend.dart';
 
 /// A typed client for one open EPIC wallet: the [EpicWalletApi] of the native
 /// backend. The wallet-less operations are static members here, and
-/// [EpicNativeBackend] offers them as a [EpicWalletBackend].
+/// [EpicNativeBackend] offers them as an [EpicWalletBackend].
 ///
 /// The native library is synchronous, so every wallet operation runs in a
 /// short-lived isolate. Operations of one client run one after another in
 /// the order they were called; [startListener] is the one exception,
-/// because it takes no wallet lock and should not wait behind a long scan.
+/// because it should not wait behind a long scan.
 /// Amounts are `BigInt` base units; see `formatEpic` and `parseEpic`.
 ///
 /// Errors reach the caller in three ways:
@@ -29,7 +29,7 @@ import 'epic_native_backend.dart';
 ///   returned future. The one bad argument found later is a string with
 ///   U+0000: it is rejected where it is converted, inside the operation, so
 ///   its [ArgumentError] arrives through the future.
-/// - Everything the native library reports arrives as a [EpicException]
+/// - Everything the native library reports arrives as an [EpicException]
 ///   through the returned future.
 /// - Native output that does not have the documented shape surfaces as a
 ///   [FormatException], also through the returned future. It means a
@@ -150,9 +150,11 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
   /// Checks [address] for [network].
   ///
   /// Accepts an Epicbox address (a public key, with or without `epicbox://`
-  /// and with or without `@` and a relay) and an `http(s)` URL. Throws
-  /// [EpicInvalidAddressException] for anything else, including an Epicbox
-  /// address of the other network.
+  /// and with or without `@` and a server) and an `http(s)` URL. Throws
+  /// [EpicInvalidAddressException] for anything else, including a Floonet
+  /// address on another network and the other way round, and
+  /// [EpicNotSupportedException] for an Epicbox address of another network
+  /// than that of a wallet that is open in this process.
   static Future<EpicAddressValidation> validateAddress(
     String address,
     EpicNetwork network,
@@ -303,31 +305,6 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
     });
   });
 
-  /// Encodes slate JSON as a plain Slatepack for [network] without a
-  /// wallet. Encrypting one takes a wallet: [encodeSlatepack].
-  static Future<EpicSlatepack> encodeSlatepackWithoutWallet(
-    String slateJson,
-    EpicNetwork network,
-  ) => _encodeSlatepack(0, network.value, slateJson, null);
-
-  /// Reads a plain Slatepack for [network] without a wallet.
-  ///
-  /// An encrypted Slatepack throws [EpicSlateException], because only a
-  /// wallet can decrypt it.
-  static Future<EpicSlatepackInfo> decodeSlatepackWithoutWallet(
-    String armored,
-    EpicNetwork network,
-  ) => _decodeSlatepack(0, network.value, armored);
-
-  /// The Epicbox listener registered in this process, or null.
-  ///
-  /// It can be one this isolate did not start, left over from before a hot
-  /// restart, and it can be one that has ended and was not stopped yet. A
-  /// direct call that does not wait.
-  static EpicListenerInfo? currentListener() => EpicListenerInfo.fromJson(
-    decodeJsonObject(unwrapFfiResult(bindings.epic_listener_current())),
-  );
-
   /// What the listener with this id is doing. An id that names no listener
   /// reads as [EpicListenerStatus.exited]. A direct call that does not wait.
   static EpicListenerStatus listenerStatus(int listenerId) {
@@ -428,10 +405,11 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
   void _keepAlive() {}
 
   @override
-  Future<EpicAddressInfo> getAddress() {
+  Future<EpicAddressInfo> getAddress({int index = 0}) {
     _ensureOpen();
+    final nativeIndex = requireU32(index, 'index');
     final handle = _handle;
-    return _enqueue(() => _getAddress(handle));
+    return _enqueue(() => _getAddress(handle, nativeIndex));
   }
 
   @override
@@ -555,11 +533,18 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
   }
 
   @override
-  Future<EpicSlate> send(EpicSendArgs args, {required String address}) {
+  Future<EpicSlate> send(
+    EpicSendArgs args, {
+    required String address,
+    EpicboxServer? epicboxServer,
+  }) {
     _ensureOpen();
     final argsJson = jsonEncode(<String, Object?>{
       ...args.toJson(),
       'address': address,
+      'epicbox_domain': epicboxServer?.domain,
+      'epicbox_port': epicboxServer?.port,
+      'epicbox_protocol_unsecure': !(epicboxServer?.secure ?? true),
     });
     final handle = _handle;
     return _enqueue(() => _send(handle, argsJson));
@@ -587,54 +572,30 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
     return _enqueue(() => _cancelTransaction(handle, nativeTxId, slateId));
   }
 
-  @override
-  Future<EpicSlatepack> encodeSlatepack(String slateJson, {String? recipient}) {
-    _ensureOpen();
-    final handle = _handle;
-    final networkValue = network.value;
-    return _enqueue(
-      () => _encodeSlatepack(handle, networkValue, slateJson, recipient),
-    );
-  }
-
-  @override
-  Future<EpicSlatepackInfo> decodeSlatepack(String armored) {
-    _ensureOpen();
-    final handle = _handle;
-    final networkValue = network.value;
-    return _enqueue(() => _decodeSlatepack(handle, networkValue, armored));
-  }
-
   /// Starts the Epicbox listener as [EpicWalletApi.startListener] describes.
   ///
   /// The native start returns at once. This then reads the listener's
-  /// status every 100 ms and returns once it has read `running` for
-  /// [settleTime] without a break. A listener that exits meanwhile, or one
-  /// that is not running when [startTimeout] is over, is stopped again and
-  /// the call throws [EpicHttpException]. Its `details` hold the
-  /// `listener_id`, and `stopped` false when the listener was still ending
-  /// after the stop: [stopListener] has to be called again then, before
-  /// another start.
+  /// status every 100 ms and returns once it reads `running`, which is
+  /// when the listener has subscribed to the wallet's address. A listener
+  /// that exits before that, or one that is not running when
+  /// [startTimeout] is over, is stopped again and the call throws
+  /// [EpicHttpException]. Its `details` hold the `listener_id`, and
+  /// `stopped` false when the listener was still ending after the stop:
+  /// [stopListener] has to be called again then, before another start.
   ///
   /// It does not wait in the operation queue, so it also works while a
-  /// scan runs. Throws [ArgumentError] unless [epicboxPort] is null or between
-  /// 1 and 65535.
+  /// scan runs.
   @override
   Future<EpicListenerInfo> startListener({
-    String? epicboxDomain,
-    int? epicboxPort,
-    Duration startTimeout = const Duration(seconds: 10),
-    Duration settleTime = const Duration(seconds: 2),
+    EpicboxServer? epicboxServer,
+    Duration startTimeout = const Duration(seconds: 40),
   }) {
     _ensureOpen();
-    if (epicboxPort != null && (epicboxPort < 1 || epicboxPort > 0xFFFF)) {
-      throw ArgumentError.value(epicboxPort, 'epicboxPort', 'not between 1 and 65535');
-    }
     return _startAndAwaitListener(
-      epicboxDomain,
-      epicboxPort ?? 0,
+      epicboxServer?.domain,
+      epicboxServer?.port ?? 0,
+      !(epicboxServer?.secure ?? true),
       startTimeout,
-      settleTime,
     );
   }
 
@@ -643,11 +604,16 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
   Future<EpicListenerInfo> _startAndAwaitListener(
     String? epicboxDomain,
     int nativePort,
+    bool protocolUnsecure,
     Duration startTimeout,
-    Duration settleTime,
   ) async {
-    final listener = await _startListener(_handle, epicboxDomain, nativePort);
-    var failure = await _waitForListener(listener.id, startTimeout, settleTime);
+    final listener = await _startListener(
+      _handle,
+      epicboxDomain,
+      nativePort,
+      protocolUnsecure,
+    );
+    var failure = await _waitForListener(listener.id, startTimeout);
     if (failure == null) {
       _keepAlive();
       return listener;
@@ -667,33 +633,34 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
     );
   }
 
-  /// Returns null once the listener has run for [settleTime], or why it is
-  /// not running.
+  /// Returns null once the listener is running, or why it is not.
   static Future<String?> _waitForListener(
     int listenerId,
     Duration startTimeout,
-    Duration settleTime,
   ) async {
     final clock = Stopwatch()..start();
-    Duration? runningSince;
     while (true) {
       final status = listenerStatus(listenerId);
-      final now = clock.elapsed;
+      if (status == EpicListenerStatus.running) return null;
       if (status == EpicListenerStatus.exited) {
         return 'the Epicbox listener ended while starting';
       }
-      if (status == EpicListenerStatus.running) {
-        runningSince ??= now;
-        if (now - runningSince >= settleTime) return null;
-      } else {
-        runningSince = null;
-      }
-      if (runningSince == null && now >= startTimeout) {
+      if (clock.elapsed >= startTimeout) {
         return 'the Epicbox listener did not start within '
             '${startTimeout.inMilliseconds} ms';
       }
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
+  }
+
+  @override
+  EpicListenerInfo? currentListener() {
+    _ensureOpen();
+    return EpicListenerInfo.fromJson(
+      decodeJsonObject(
+        unwrapFfiResult(bindings.epic_listener_current(_handle)),
+      ),
+    );
   }
 
   /// Closes the wallet as [EpicWalletApi.close] describes. Releasing the
@@ -736,12 +703,13 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
   // method could drag `this` (a Finalizable with a StreamController) into
   // the message, and Isolate.run rejects that.
 
-  static Future<EpicAddressInfo> _getAddress(int handle) => Isolate.run(() {
-    final json = decodeJsonObject(
-      unwrapFfiResult(bindings.epic_wallet_get_address(handle)),
-    );
-    return EpicAddressInfo.fromJson(json);
-  });
+  static Future<EpicAddressInfo> _getAddress(int handle, int index) =>
+      Isolate.run(() {
+        final json = decodeJsonObject(
+          unwrapFfiResult(bindings.epic_wallet_get_address(handle, index)),
+        );
+        return EpicAddressInfo.fromJson(json);
+      });
 
   static Future<EpicChainTip> _getChainHeight(int handle) => Isolate.run(() {
     final json = decodeJsonObject(
@@ -844,52 +812,14 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
     return EpicFeeEstimate.fromJson(json);
   });
 
-  static Future<EpicTxList> _getTransactions(int handle, bool refreshFromNode) =>
-      Isolate.run(() {
-        final json = decodeJsonObject(
-          unwrapFfiResult(bindings.epic_txs_get(handle, refreshFromNode)),
-        );
-        return EpicTxList.fromJson(json);
-      });
-
-  static Future<EpicSlatepackInfo> _decodeSlatepack(
+  static Future<EpicTxList> _getTransactions(
     int handle,
-    int networkValue,
-    String armored,
+    bool refreshFromNode,
   ) => Isolate.run(() {
-    return usingSecretArena((arena) {
-      final json = decodeJsonObject(
-        unwrapFfiResult(
-          bindings.epic_slatepack_decode(
-            handle,
-            networkValue,
-            toCString(armored, arena),
-          ),
-        ),
-      );
-      return EpicSlatepackInfo.fromJson(json);
-    });
-  });
-
-  static Future<EpicSlatepack> _encodeSlatepack(
-    int handle,
-    int networkValue,
-    String slateJson,
-    String? recipient,
-  ) => Isolate.run(() {
-    return usingSecretArena((arena) {
-      final json = decodeJsonObject(
-        unwrapFfiResult(
-          bindings.epic_slatepack_encode(
-            handle,
-            networkValue,
-            toCString(slateJson, arena),
-            toCStringOrNull(recipient, arena),
-          ),
-        ),
-      );
-      return EpicSlatepack.fromJson(json);
-    });
+    final json = decodeJsonObject(
+      unwrapFfiResult(bindings.epic_txs_get(handle, refreshFromNode)),
+    );
+    return EpicTxList.fromJson(json);
   });
 
   static Future<EpicSlate> _initSend(int handle, String argsJson) =>
@@ -904,16 +834,17 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
         });
       });
 
-  static Future<EpicSlate> _send(int handle, String argsJson) => Isolate.run(() {
-    return usingSecretArena((arena) {
-      final json = decodeJsonObject(
-        unwrapFfiResult(
-          bindings.epic_tx_send(handle, toCString(argsJson, arena)),
-        ),
-      );
-      return EpicSlate.fromJson(json);
-    });
-  });
+  static Future<EpicSlate> _send(int handle, String argsJson) =>
+      Isolate.run(() {
+        return usingSecretArena((arena) {
+          final json = decodeJsonObject(
+            unwrapFfiResult(
+              bindings.epic_tx_send(handle, toCString(argsJson, arena)),
+            ),
+          );
+          return EpicSlate.fromJson(json);
+        });
+      });
 
   static Future<EpicSlate> _receive(int handle, String slateJson) =>
       Isolate.run(() {
@@ -955,6 +886,7 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
     int handle,
     String? epicboxDomain,
     int epicboxPort,
+    bool protocolUnsecure,
   ) => Isolate.run(() {
     return usingSecretArena((arena) {
       final json = decodeJsonObject(
@@ -963,6 +895,7 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
             handle,
             toCStringOrNull(epicboxDomain, arena),
             epicboxPort,
+            protocolUnsecure,
           ),
         ),
       );

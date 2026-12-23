@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../internal/json_helpers.dart';
 
 /// The kind of a transaction log entry.
@@ -8,7 +10,8 @@ enum EpicTxType {
   /// A received transaction.
   txReceived('TxReceived'),
 
-  /// A sent transaction.
+  /// A sent transaction that is on the chain. Before the wallet has seen
+  /// it there it is [txSentCreated] or [txSentMempool].
   txSent('TxSent'),
 
   /// A received transaction that was cancelled.
@@ -17,8 +20,16 @@ enum EpicTxType {
   /// A sent transaction that was cancelled.
   txSentCancelled('TxSentCancelled'),
 
-  /// A received transaction that a reorg took off the chain.
-  txReverted('TxReverted'),
+  /// A send whose slate was made and that the wallet has not seen on the
+  /// chain or in the node's pool.
+  txSentCreated('TxSentCreated'),
+
+  /// A send the wallet's Epicbox listener finalized, posted and then saw in
+  /// the node's pool.
+  txSentMempool('TxSentMempool'),
+
+  /// A received transaction seen in the node's pool.
+  txReceivedMempool('TxReceivedMempool'),
 
   /// A type this version of the package does not know.
   unknown('Unknown');
@@ -39,6 +50,13 @@ enum EpicTxType {
   /// Whether this is one of the two cancelled types.
   bool get isCancelled =>
       this == txSentCancelled || this == txReceivedCancelled;
+
+  /// Whether this is one of the types of a send that was not cancelled.
+  bool get isSent =>
+      this == txSent || this == txSentCreated || this == txSentMempool;
+
+  /// Whether this is one of the types of a receive that was not cancelled.
+  bool get isReceived => this == txReceived || this == txReceivedMempool;
 }
 
 /// What one participant of a transaction signed into its slate.
@@ -101,7 +119,7 @@ final class EpicTxLogEntry {
     required this.creationTime,
     required this.confirmationTime,
     required this.confirmed,
-    required this.outputHeight,
+    required this.confirmationHeight,
     required this.numInputs,
     required this.numOutputs,
     required this.amountCredited,
@@ -112,7 +130,7 @@ final class EpicTxLogEntry {
     required this.storedTx,
     required this.kernelExcess,
     required this.kernelLookupMinHeight,
-    required this.revertedAfterSecs,
+    required this.paymentProofJson,
   });
 
   /// Reads one entry of the native `epic_txs_get` document.
@@ -130,7 +148,10 @@ final class EpicTxLogEntry {
         'confirmation_ts',
       ),
       confirmed: readBool(json['confirmed'], 'confirmed'),
-      outputHeight: readInt(json['output_height'], 'output_height'),
+      confirmationHeight: readOptionalInt(
+        json['confirmation_height'],
+        'confirmation_height',
+      ),
       numInputs: readInt(json['num_inputs'], 'num_inputs'),
       numOutputs: readInt(json['num_outputs'], 'num_outputs'),
       amountCredited: readBigInt(json['amount_credited'], 'amount_credited'),
@@ -154,10 +175,9 @@ final class EpicTxLogEntry {
         json['kernel_lookup_min_height'],
         'kernel_lookup_min_height',
       ),
-      revertedAfterSecs: readOptionalInt(
-        json['reverted_after_secs'],
-        'reverted_after_secs',
-      ),
+      paymentProofJson: json['payment_proof'] == null
+          ? null
+          : jsonEncode(json['payment_proof']),
     );
   }
 
@@ -178,9 +198,9 @@ final class EpicTxLogEntry {
   /// The kind of entry.
   final EpicTxType type;
 
-  /// Where the transaction went or came from, as the wallet recorded it:
-  /// an Epicbox address, a URL, or a word such as `offline` for a send that
-  /// left the wallet as a slate. Null when nothing was recorded.
+  /// The Epicbox address the transaction went to or came from, as the
+  /// wallet recorded it. Null when it recorded none: a coinbase, and a
+  /// transaction whose slates did not travel over Epicbox.
   final String? address;
 
   /// When the entry was created, UTC.
@@ -192,9 +212,9 @@ final class EpicTxLogEntry {
   /// Whether the transaction is on the chain.
   final bool confirmed;
 
-  /// The height of the block that holds the transaction's output, 0 until
-  /// the wallet has seen it there.
-  final int outputHeight;
+  /// The chain height at which the wallet saw the transaction confirmed,
+  /// or null.
+  final int? confirmationHeight;
 
   /// How many of the wallet's outputs the transaction spends.
   final int numInputs;
@@ -228,9 +248,9 @@ final class EpicTxLogEntry {
   /// The height from which the wallet looks for the kernel, or null.
   final int? kernelLookupMinHeight;
 
-  /// For a reverted entry, how many seconds after its confirmation the
-  /// reorg took it off the chain; null otherwise.
-  final int? revertedAfterSecs;
+  /// The payment proof the wallet stored with the transaction, as JSON, or
+  /// null without one.
+  final String? paymentProofJson;
 
   /// What this entry changed in the balance, in base units: credited minus
   /// debited. Negative for a send.
@@ -247,7 +267,7 @@ final class EpicTxLogEntry {
       other.creationTime == creationTime &&
       other.confirmationTime == confirmationTime &&
       other.confirmed == confirmed &&
-      other.outputHeight == outputHeight &&
+      other.confirmationHeight == confirmationHeight &&
       other.numInputs == numInputs &&
       other.numOutputs == numOutputs &&
       other.amountCredited == amountCredited &&
@@ -258,7 +278,7 @@ final class EpicTxLogEntry {
       other.storedTx == storedTx &&
       other.kernelExcess == kernelExcess &&
       other.kernelLookupMinHeight == kernelLookupMinHeight &&
-      other.revertedAfterSecs == revertedAfterSecs;
+      other.paymentProofJson == paymentProofJson;
 
   static bool _sameMessages(List<EpicTxMessage>? a, List<EpicTxMessage>? b) {
     if (a == null || b == null) return a == b;
@@ -275,7 +295,7 @@ final class EpicTxLogEntry {
     creationTime,
     confirmationTime,
     confirmed,
-    outputHeight,
+    confirmationHeight,
     numInputs,
     numOutputs,
     amountCredited,
@@ -286,7 +306,7 @@ final class EpicTxLogEntry {
     storedTx,
     kernelExcess,
     kernelLookupMinHeight,
-    revertedAfterSecs,
+    paymentProofJson,
   );
 
   @override

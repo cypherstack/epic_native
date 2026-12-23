@@ -12,7 +12,7 @@ Future<void> describeWallet(
   try {
     final address = await wallet.getAddress();
     final balance = await wallet.getBalance(refreshFromNode: false);
-    print('Address: ${address.epicboxAddress}');
+    print('Address: ${address.addressOn(EpicboxServer())}');
     print('Spendable: ${formatEpic(balance.amountCurrentlySpendable)} EPIC');
   } finally {
     await wallet.close();

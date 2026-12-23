@@ -34,7 +34,7 @@ final class EpicWalletConfig {
 
   /// Whether the wallet may use the network. When false, every operation
   /// that would contact the node, another wallet or the Epicbox relay fails
-  /// at once with a `EpicNodeException` whose `details['reason']` is
+  /// at once with an `EpicNodeException` whose `details['reason']` is
   /// `network_disabled`, and no connection is opened. [nodeUrl] must still
   /// be a valid URL. Change it later with `EpicWalletApi.updateNetwork`.
   final bool networkEnabled;

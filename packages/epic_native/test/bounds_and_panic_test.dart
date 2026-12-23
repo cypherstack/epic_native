@@ -102,9 +102,8 @@ void main() {
         expect(() => wallet.receive('{}'), throwsStateError);
         expect(() => wallet.finalize('{}'), throwsStateError);
         expect(() => wallet.cancelTransaction(txId: 0), throwsStateError);
-        expect(() => wallet.encodeSlatepack('{}'), throwsStateError);
-        expect(() => wallet.decodeSlatepack('x'), throwsStateError);
         expect(wallet.startListener, throwsStateError);
+        expect(wallet.currentListener, throwsStateError);
       },
     );
 

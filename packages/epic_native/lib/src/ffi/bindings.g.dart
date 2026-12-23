@@ -15,8 +15,12 @@ import 'dart:ffi' as ffi;
 import '' as self;
 
 /// Validates `address` for `network` (0 mainnet, 1 floonet, 2 user testing,
-/// 3 automated testing) and returns `{"kind", "address", "public_key"}`.
-/// `kind` is "epicbox" or "http".
+/// 3 automated testing) and returns `{"kind", "address", "public_key",
+/// "domain", "port"}`. `kind` is "epicbox" or "http".
+///
+/// epic-wallet reads the network from one value per process, so an Epicbox
+/// address is refused with NotSupported while a wallet of another network
+/// is open. An http(s) URL does not depend on the network.
 @ffi.Native<EpicFfiResult Function(ffi.Pointer<ffi.Char>, ffi.Uint8)>()
 external EpicFfiResult epic_address_validate(
   ffi.Pointer<ffi.Char> address,
@@ -32,24 +36,34 @@ external void epic_ffi_result_free(EpicFfiResult res);
 @ffi.Native<EpicFfiResult Function(ffi.Pointer<ffi.Char>)>()
 external EpicFfiResult epic_init_logs(ffi.Pointer<ffi.Char> log_level);
 
-/// Returns `{"listener_id", "handle"}` of the registered listener, both
-/// null when there is none.
-@ffi.Native<EpicFfiResult Function()>()
-external EpicFfiResult epic_listener_current();
+/// Returns `{"listener_id", "handle", "address"}` of the listener
+/// registered for a wallet, all null when there is none. A listener that
+/// has ended stays registered until it is stopped or replaced.
+@ffi.Native<EpicFfiResult Function(ffi.Uint64)>()
+external EpicFfiResult epic_listener_current(int handle);
 
-/// Starts the Epicbox listener for a wallet and returns
-/// `{"listener_id", "handle"}` at once; `epic_listener_status` tells when it
-/// is running. `epicbox_domain` may be NULL or empty for epicbox.epic.mw and
-/// `epicbox_port` 0 for 443. A listener that has ended is replaced. While one
-/// is starting, running or stopping, a start is refused with WalletBusy,
-/// whose details hold its `listener_id` and `handle`: stop that one first.
+/// Starts the wallet's Epicbox listener and returns
+/// `{"listener_id", "handle", "address"}` at once; `epic_listener_status`
+/// tells when it is running. `epicbox_domain` may be NULL or empty for
+/// epicbox.epiccash.com, and `epicbox_port` 0 for the default port, which
+/// is 443, or 80 when `epicbox_protocol_unsecure` picks `ws://` over
+/// `wss://`. The listener subscribes to the wallet's address at index 0.
+/// A listener of the wallet that has ended is replaced. While one is
+/// starting, running or stopping, a start is refused with WalletBusy, whose
+/// details hold its `listener_id` and `handle`: stop that one first.
 @ffi.Native<
-  EpicFfiResult Function(ffi.Uint64, ffi.Pointer<ffi.Char>, ffi.Uint16)
+  EpicFfiResult Function(
+    ffi.Uint64,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint16,
+    ffi.Bool,
+  )
 >()
 external EpicFfiResult epic_listener_start(
   int handle,
   ffi.Pointer<ffi.Char> epicbox_domain,
   int epicbox_port,
+  bool epicbox_protocol_unsecure,
 );
 
 /// Returns `{"status"}` of a listener: "starting", "running", "stopping"
@@ -58,12 +72,12 @@ external EpicFfiResult epic_listener_start(
 @ffi.Native<EpicFfiResult Function(ffi.Uint64)>()
 external EpicFfiResult epic_listener_status(int listener_id);
 
-/// Stops a listener and waits up to ten seconds for its broker thread to
-/// exit. Returns `{"stopped", "error"}`. When `stopped` is true the
-/// listener is gone, and `error` is why it ended if it ended on its own. An
-/// id that is no longer registered reports stopped. When `stopped` is false
-/// the listener is still stopping, stays registered, and the call can be
-/// repeated.
+/// Stops a listener and waits up to ten seconds for its thread to end.
+/// Returns `{"stopped", "error"}`. When `stopped` is true the listener is
+/// gone, and `error` is why it ended if it ended on its own. An id that is
+/// no longer registered reports stopped. When `stopped` is false the
+/// listener is still stopping (it is in the middle of a slate), stays
+/// registered, and the call can be repeated.
 @ffi.Native<EpicFfiResult Function(ffi.Uint64)>()
 external EpicFfiResult epic_listener_stop(int listener_id);
 
@@ -76,50 +90,22 @@ external EpicFfiResult epic_mnemonic_generate(int word_count);
 @ffi.Native<EpicFfiResult Function(ffi.Pointer<ffi.Char>)>()
 external EpicFfiResult epic_mnemonic_validate(ffi.Pointer<ffi.Char> mnemonic);
 
-/// Checks a node without a wallet: `get_version`, then `get_tip`, as a
-/// wallet on `network` (0 mainnet, 1 floonet, 2 user testing, 3 automated
-/// testing) would ask. Returns
-/// `{"node_version", "block_header_version", "height", "hash"}`.
+/// Checks a node without a wallet: `get_version`, then `get_tip`. Returns
+/// `{"node_version", "block_header_version", "height", "hash"}`. `network`
+/// (0 mainnet, 1 floonet, 2 user testing, 3 automated testing) is checked
+/// to be one of the four and otherwise unused: the two requests are the
+/// same on every network.
 @ffi.Native<
-  EpicFfiResult Function(ffi.Pointer<ffi.Char>, ffi.Pointer<ffi.Char>, ffi.Uint8)
+  EpicFfiResult Function(
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint8,
+  )
 >()
 external EpicFfiResult epic_node_test_connection(
   ffi.Pointer<ffi.Char> node_url,
   ffi.Pointer<ffi.Char> api_secret,
   int network,
-);
-
-/// Decodes a slatepack. An encrypted one needs the `handle` of the wallet
-/// it was made for; `network` is used when `handle` is 0. Returns
-/// `{"slate_id", "amount", "fee", "content", "sender", "recipient",
-/// "is_encrypted", "slate_json"}`.
-@ffi.Native<
-  EpicFfiResult Function(ffi.Uint64, ffi.Uint8, ffi.Pointer<ffi.Char>)
->()
-external EpicFfiResult epic_slatepack_decode(
-  int handle,
-  int network,
-  ffi.Pointer<ffi.Char> armored_slatepack,
-);
-
-/// Encodes slate JSON as a slatepack. `recipient` is NULL or empty for a
-/// plain slatepack, or the recipient's ed25519 public key as 64 hex
-/// characters for an encrypted one, which needs a wallet `handle`.
-/// `network` is used when `handle` is 0. Returns
-/// `{"slatepack", "is_encrypted"}`.
-@ffi.Native<
-  EpicFfiResult Function(
-    ffi.Uint64,
-    ffi.Uint8,
-    ffi.Pointer<ffi.Char>,
-    ffi.Pointer<ffi.Char>,
-  )
->()
-external EpicFfiResult epic_slatepack_encode(
-  int handle,
-  int network,
-  ffi.Pointer<ffi.Char> slate_json,
-  ffi.Pointer<ffi.Char> recipient,
 );
 
 /// Frees one string allocated by this library. NULL is ignored.
@@ -128,7 +114,8 @@ external void epic_string_free(ffi.Pointer<ffi.Char> ptr);
 
 /// Creates (or opens, if `wallet.seed` exists) a wallet in
 /// `<wallet_dir>/wallet_data` connected to the in-process chain in
-/// `chain_dir` as `client_id`. Returns `{"handle": u64}`.
+/// `chain_dir` as `client_id`. `network` must be 3 (automated testing), the
+/// network of the chain. Returns `{"handle": u64}`.
 @ffi.Native<
   EpicFfiResult Function(
     ffi.Pointer<ffi.Char>,
@@ -208,14 +195,23 @@ external EpicFfiResult epic_tx_receive(
   ffi.Pointer<ffi.Char> slate_json,
 );
 
-/// Sends to an Epicbox address or an http(s) URL and waits for the other
-/// wallet: the slate goes out, its answer is checked, finalized and posted
-/// in this one call. `args_json` is `epic_tx_init_send`'s plus the required
-/// `"address"`. A send to an Epicbox address needs the wallet's listener
-/// running. Returns `{"slate_id", "amount", "fee", "commit_id",
-/// "slate_json"}` of the finalized slate.
+/// Sends to an Epicbox address or to an http(s) URL. `args_json` is
+/// `epic_tx_init_send`'s plus the required `"address"` and, for an Epicbox
+/// address, the server this wallet posts through: `"epicbox_domain"`,
+/// `"epicbox_port"` and `"epicbox_protocol_unsecure"`, read as
+/// `epic_listener_start` reads them. Returns
+/// `{"slate_id", "amount", "fee", "commit_id", "slate_json"}`.
+///
+/// Over HTTP the call waits for the other wallet: the slate goes out, its
+/// answer is checked, finalized and posted, and the slate returned is the
+/// finalized one. To an Epicbox address the call posts the slate, locks its
+/// inputs and returns the slate as it was posted; the other wallet's answer
+/// arrives at this wallet's listener, which finalizes and posts it.
 @ffi.Native<EpicFfiResult Function(ffi.Uint64, ffi.Pointer<ffi.Char>)>()
-external EpicFfiResult epic_tx_send(int handle, ffi.Pointer<ffi.Char> args_json);
+external EpicFfiResult epic_tx_send(
+  int handle,
+  ffi.Pointer<ffi.Char> args_json,
+);
 
 /// Lists the wallet's transactions: `{"refreshed_from_node", "txs"}`.
 @ffi.Native<EpicFfiResult Function(ffi.Uint64, ffi.Bool)>()
@@ -273,10 +269,11 @@ external EpicFfiResult epic_wallet_delete(
   int handle,
 );
 
-/// Returns `{"epicbox_address", "public_key"}`: the wallet's Epicbox address
-/// (`epicbox://<public_key>`, without a domain) and the key alone.
-@ffi.Native<EpicFfiResult Function(ffi.Uint64)>()
-external EpicFfiResult epic_wallet_get_address(int handle);
+/// Returns `{"public_key", "index"}`: the public key of the wallet's Epicbox
+/// address at derivation `index`. The address is `<public_key>@<domain>` for
+/// the Epicbox server the wallet listens on; a listener uses index 0.
+@ffi.Native<EpicFfiResult Function(ffi.Uint64, ffi.Uint32)>()
+external EpicFfiResult epic_wallet_get_address(int handle, int index);
 
 /// Returns every `WalletInfo` amount in base units plus `refreshed_from_node`.
 @ffi.Native<EpicFfiResult Function(ffi.Uint64, ffi.Bool, ffi.Uint64)>()

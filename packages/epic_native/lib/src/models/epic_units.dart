@@ -1,20 +1,23 @@
 /// Constants for the unit of account.
 abstract final class EpicUnits {
-  /// Nanoepic in one epic.
-  static final BigInt base unitsPerEpic = BigInt.from(1000000000);
+  /// Base units in one EPIC.
+  static final BigInt baseUnitsPerEpic = BigInt.from(100000000);
 
-  /// Decimal places of a epic amount.
-  static const int decimals = 9;
+  /// Decimal places of an EPIC amount.
+  static const int decimals = 8;
 }
 
-/// Formats [base units] as a decimal epic amount without rounding.
+/// Formats [baseUnits] as a decimal EPIC amount without rounding.
 ///
 /// Trailing zeros are dropped, and so is the point when nothing follows it:
-/// `1500000000` gives `1.5`, `2000000000` gives `2` and `1` gives
-/// `0.000000001`.
-String formatEpic(BigInt base units) {
-  final negative = base units.isNegative;
-  final digits = base units.abs().toString().padLeft(EpicUnits.decimals + 1, '0');
+/// `150000000` gives `1.5`, `200000000` gives `2` and `1` gives
+/// `0.00000001`.
+String formatEpic(BigInt baseUnits) {
+  final negative = baseUnits.isNegative;
+  final digits = baseUnits.abs().toString().padLeft(
+    EpicUnits.decimals + 1,
+    '0',
+  );
   final split = digits.length - EpicUnits.decimals;
   final whole = digits.substring(0, split);
   final fraction = digits.substring(split).replaceFirst(RegExp(r'0+$'), '');
@@ -22,20 +25,20 @@ String formatEpic(BigInt base units) {
   return negative ? '-$text' : text;
 }
 
-final RegExp _epicAmount = RegExp(r'^(\d+)(?:\.(\d{1,9}))?$');
+final RegExp _epicAmount = RegExp(r'^(\d+)(?:\.(\d{1,8}))?$');
 
-/// Parses a decimal epic amount such as `1`, `1.5` or `0.000000001` into
+/// Parses a decimal EPIC amount such as `1`, `1.5` or `0.00000001` into
 /// base units.
 ///
-/// Surrounding white space is ignored. More than nine decimals, a sign, an
+/// Surrounding white space is ignored. More than eight decimals, a sign, an
 /// exponent or a separator other than the point throw a [FormatException],
 /// because rounding an amount silently is never right.
 BigInt parseEpic(String text) {
   final match = _epicAmount.firstMatch(text.trim());
   if (match == null) {
-    throw FormatException('not a epic amount with at most 9 decimals', text);
+    throw FormatException('not an EPIC amount with at most 8 decimals', text);
   }
   final whole = BigInt.parse(match.group(1)!);
   final fraction = (match.group(2) ?? '').padRight(EpicUnits.decimals, '0');
-  return whole * EpicUnits.base unitsPerEpic + BigInt.parse(fraction);
+  return whole * EpicUnits.baseUnitsPerEpic + BigInt.parse(fraction);
 }

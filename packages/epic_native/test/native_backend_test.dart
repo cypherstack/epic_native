@@ -20,11 +20,11 @@ void main() {
     final wallet = await createTestWallet(dir);
     final address = await wallet.getAddress();
     final validation = await backend.validateAddress(
-      address.epicboxAddress,
+      address.publicKey,
       EpicNetwork.automatedTesting,
     );
     expect(validation.kind, EpicAddressKind.epicbox);
-    expect(validation.address, address.epicboxAddress);
+    expect(validation.address, address.addressOn(EpicboxServer()));
     expect(validation.publicKey, address.publicKey);
     expect(
       backend.validateAddressSync(
@@ -59,7 +59,7 @@ void main() {
     );
   });
 
-  test('wallet-less node and Slatepack calls', () async {
+  test('a node check without a wallet', () async {
     await expectLater(
       backend.testNodeConnection(
         nodeUrl: 'http://127.0.0.1:1',
@@ -67,30 +67,17 @@ void main() {
       ),
       throwsA(isA<EpicNodeException>()),
     );
-    await expectLater(
-      backend.decodeSlatepackWithoutWallet(
-        'not a slatepack',
-        EpicNetwork.automatedTesting,
-      ),
-      throwsA(isA<EpicSlateException>()),
-    );
-    await expectLater(
-      backend.encodeSlatepackWithoutWallet(
-        'not a slate',
-        EpicNetwork.automatedTesting,
-      ),
-      throwsA(isA<EpicException>()),
-    );
   });
 
   test('listener calls without a listener', () async {
-    // Another test file may hold the one listener of the process, so this
-    // only uses an id no listener has.
     const noListener = 0x7FFFFFFFFFFFFFFF;
     expect(backend.listenerStatus(noListener), EpicListenerStatus.exited);
     final stop = await backend.stopListener(noListener);
     expect(stop.stopped, isTrue);
     expect(stop.error, isNull);
-    expect(backend.currentListener, returnsNormally);
+
+    final dir = await makeTempDir();
+    final EpicWalletApi wallet = await createTestWallet(dir);
+    expect(wallet.currentListener(), isNull);
   });
 }

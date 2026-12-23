@@ -14,13 +14,12 @@ void main() {
   final balance = EpicBalance.fromJson({
     'last_confirmed_height': 7,
     'minimum_confirmations': 10,
-    'total': 2500000000,
+    'total': 250000000,
     'amount_awaiting_finalization': 0,
     'amount_awaiting_confirmation': 0,
-    'amount_immature': 1000000000,
-    'amount_currently_spendable': 1500000000,
+    'amount_immature': 100000000,
+    'amount_currently_spendable': 150000000,
     'amount_locked': 0,
-    'amount_reverted': 0,
     'refreshed_from_node': false,
   });
   final error = EpicException.fromJson(18, '{"code":18,"message":"busy"}');

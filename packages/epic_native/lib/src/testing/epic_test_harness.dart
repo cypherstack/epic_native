@@ -20,20 +20,21 @@ abstract final class EpicTestChain {
   /// by every wallet created with it.
   ///
   /// [clientId] must be non-empty, unique per chain and not `node`. Reusing
-  /// an id re-attaches that wallet. Every [network] is accepted, but the
-  /// chain is always automated testing, so use
-  /// [EpicNetwork.automatedTesting] for flows that need funds.
+  /// an id re-attaches that wallet. The wallet is on
+  /// [EpicNetwork.automatedTesting], the network of the chain.
   ///
   /// Like `EpicWalletClient.open`, this throws [EpicWalletBusyException] when
-  /// the directory is held by another wallet in the process.
+  /// the directory is held by another wallet in the process, and
+  /// [EpicNotSupportedException] while a wallet of another network is open
+  /// in it.
   static Future<EpicWalletClient> createWallet({
     required String chainDir,
     required String walletDir,
     required String clientId,
-    EpicNetwork network = EpicNetwork.automatedTesting,
     String? mnemonic,
     required String password,
   }) async {
+    const network = EpicNetwork.automatedTesting;
     final networkValue = network.value;
     final int handle;
     try {
