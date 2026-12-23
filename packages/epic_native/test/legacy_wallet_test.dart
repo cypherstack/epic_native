@@ -1,7 +1,17 @@
-// Opens wallets that flutter_libepic's own native library wrote. The
-// fixtures were made by tool/legacy_fixture.dart with the Linux library
-// flutter_libepic's dnix.lock names; each expected.json holds that library's
+// Opens wallets that flutter_libepiccash's own native library wrote. The
+// fixtures were made by tool/legacy_fixture.dart with that library, built
+// from the commit Stack Wallet pins; each expected.json holds the library's
 // answers about the wallet beside it.
+//
+// dart test runs every test file of the package in one process, and a
+// process holds wallets of one network at a time. So in a run of the whole
+// package these wallets open on the automated testing network like every
+// other one. With EPIC_FIXTURE_NETWORKS=1, which needs this file to run
+// alone, each opens on the network it was written for:
+//
+//   EPIC_FIXTURE_NETWORKS=1 dart test test/legacy_wallet_test.dart
+//
+// tool/ci.dart runs both.
 library;
 
 import 'dart:convert';
@@ -38,60 +48,79 @@ Future<({Directory dir, Map<String, Object?> expected})> _fixture(
 }
 
 /// The legacy library reports balances as EPIC in a double.
-BigInt _nano(Object? epic) => BigInt.from(((epic! as num) * 1e9).round());
+BigInt _base(Object? epic) => BigInt.from(((epic! as num) * 1e8).round());
+
+/// [written] when this file runs alone, see the top of the file.
+EpicNetwork _networkFor(EpicNetwork written) =>
+    Platform.environment['EPIC_FIXTURE_NETWORKS'] == '1'
+    ? written
+    : EpicNetwork.automatedTesting;
 
 void main() {
-  test('a mainnet wallet created by flutter_libepic opens unchanged', () async {
-    final (:dir, :expected) = await _fixture('legacy_empty');
-    final seed = File('${dir.path}/wallet_data/wallet.seed');
-    final seedBefore = seed.readAsBytesSync();
+  test(
+    'a mainnet wallet created by flutter_libepiccash opens unchanged',
+    () async {
+      final (:dir, :expected) = await _fixture('legacy_empty');
+      final seed = File('${dir.path}/wallet_data/wallet.seed');
+      final seedBefore = seed.readAsBytesSync();
 
-    final config = EpicWalletConfig(
-      walletDir: dir.path,
-      network: EpicNetwork.mainnet,
-      nodeUrl: 'http://127.0.0.1:1',
-      networkEnabled: false,
-    );
-    final password = expected['password']! as String;
+      final config = EpicWalletConfig(
+        walletDir: dir.path,
+        network: _networkFor(EpicNetwork.mainnet),
+        nodeUrl: 'http://127.0.0.1:1',
+        networkEnabled: false,
+      );
+      final password = expected['password']! as String;
 
-    await expectLater(
-      EpicWalletClient.open(config: config, password: 'not the password'),
-      throwsA(isA<EpicInvalidPasswordException>()),
-    );
+      await expectLater(
+        EpicWalletClient.open(config: config, password: 'not the password'),
+        throwsA(isA<EpicInvalidPasswordException>()),
+      );
 
-    final wallet = await EpicWalletClient.open(
-      config: config,
-      password: password,
-    );
-    addTearDown(wallet.close);
+      final wallet = await EpicWalletClient.open(
+        config: config,
+        password: password,
+      );
+      addTearDown(wallet.close);
 
-    expect((await wallet.getAddress()).epicboxAddress, expected['address']);
-    expect(await wallet.getMnemonic(password), expected['mnemonic']);
-    final txs = await wallet.getTransactions(refreshFromNode: false);
-    expect(txs.transactions, isEmpty);
-    final balance = await wallet.getBalance(refreshFromNode: false);
-    final legacy = expected['balances_min_conf_10']! as Map<String, Object?>;
-    expect(balance.total, _nano(legacy['total']));
-    expect(
-      balance.amountCurrentlySpendable,
-      _nano(legacy['amount_currently_spendable']),
-    );
+      // The library gives the address on the public server.
+      final address = await wallet.getAddress();
+      expect(address.addressOn(EpicboxServer()), expected['address']);
+      expect(await wallet.getMnemonic(password), expected['mnemonic']);
+      final txs = await wallet.getTransactions(refreshFromNode: false);
+      expect(txs.transactions, isEmpty);
+      final balance = await wallet.getBalance(refreshFromNode: false);
+      final legacy = expected['balances_min_conf_10']! as Map<String, Object?>;
+      expect(balance.total, _base(legacy['total']));
+      expect(
+        balance.amountCurrentlySpendable,
+        _base(legacy['amount_currently_spendable']),
+      );
 
-    await wallet.close();
-    expect(seed.readAsBytesSync(), seedBefore);
-    expect(Directory(dir.path).listSync().map((e) => p.basename(e.path)), [
-      'wallet_data',
-    ], reason: 'opening adds nothing beside what the legacy library wrote');
-  });
+      await wallet.close();
+      expect(seed.readAsBytesSync(), seedBefore);
+      expect(Directory(dir.path).listSync().map((e) => p.basename(e.path)), [
+        'wallet_data',
+      ], reason: 'opening adds nothing beside what the legacy library wrote');
+      // saved_txs is the directory both libraries make for stored
+      // transactions; git keeps no empty one in the fixture.
+      expect(
+        Directory('${dir.path}/wallet_data')
+            .listSync()
+            .map((e) => p.basename(e.path)),
+        unorderedEquals(<String>['db', 'saved_txs', 'wallet.seed']),
+      );
+    },
+  );
 
-  test('a wallet flutter_libepic used shows the same history and '
+  test('a wallet flutter_libepiccash used shows the same history and '
       'balances', () async {
     final (:dir, :expected) = await _fixture('legacy_history');
     final password = expected['password']! as String;
     final wallet = await EpicWalletClient.open(
       config: EpicWalletConfig(
         walletDir: dir.path,
-        network: EpicNetwork.userTesting,
+        network: _networkFor(EpicNetwork.userTesting),
         nodeUrl: 'http://127.0.0.1:1',
         networkEnabled: false,
       ),
@@ -99,11 +128,14 @@ void main() {
     );
     addTearDown(wallet.close);
 
-    expect((await wallet.getAddress()).epicboxAddress, expected['address']);
+    expect(
+      (await wallet.getAddress()).addressOn(EpicboxServer()),
+      expected['address'],
+    );
     expect(await wallet.getMnemonic(password), expected['mnemonic']);
 
     // Every entry of the log, field by field, against the legacy library's
-    // own JSON for it: two payments received, one sent over HTTP with a
+    // own JSON for it: two payments received, one sent as a slate with a
     // note, one cancelled and one left unfinished.
     final legacyTxs = (expected['transactions']! as List)
         .cast<Map<String, Object?>>();
@@ -112,7 +144,7 @@ void main() {
       'TxReceived',
       'TxSent',
       'TxSentCancelled',
-      'TxSent',
+      'TxSentCreated',
     ]);
     final txs = (await wallet.getTransactions(refreshFromNode: false))
         .transactions;
@@ -128,7 +160,7 @@ void main() {
       expect(tx.parentKeyId, legacy['parent_key_id'], reason: reason);
       expect(tx.slateId, legacy['tx_slate_id'], reason: reason);
       expect(tx.type.wireName, legacy['tx_type'], reason: reason);
-      expect(tx.address, legacy['address'], reason: reason);
+      expect(tx.address, legacy['public_addr'], reason: reason);
       expect(tx.creationTime, time(legacy['creation_ts']), reason: reason);
       expect(
         tx.confirmationTime,
@@ -136,7 +168,11 @@ void main() {
         reason: reason,
       );
       expect(tx.confirmed, legacy['confirmed'], reason: reason);
-      expect(tx.outputHeight, legacy['output_height'], reason: reason);
+      expect(
+        tx.confirmationHeight,
+        legacy['confirmation_height'],
+        reason: reason,
+      );
       expect(tx.numInputs, legacy['num_inputs'], reason: reason);
       expect(tx.numOutputs, legacy['num_outputs'], reason: reason);
       expect(
@@ -156,6 +192,13 @@ void main() {
       expect(
         tx.kernelLookupMinHeight,
         legacy['kernel_lookup_min_height'],
+        reason: reason,
+      );
+      expect(
+        tx.paymentProofJson,
+        legacy['payment_proof'] == null
+            ? null
+            : jsonEncode(legacy['payment_proof']),
         reason: reason,
       );
       final legacyMessages =
@@ -186,21 +229,21 @@ void main() {
         minimumConfirmations: minimumConfirmations,
       );
       expect(balance.lastConfirmedHeight, legacy['last_confirmed_height']);
-      expect(balance.total, _nano(legacy['total']));
+      expect(balance.total, _base(legacy['total']));
       expect(
         balance.amountAwaitingFinalization,
-        _nano(legacy['amount_awaiting_finalization']),
+        _base(legacy['amount_awaiting_finalization']),
       );
       expect(
         balance.amountAwaitingConfirmation,
-        _nano(legacy['amount_awaiting_confirmation']),
+        _base(legacy['amount_awaiting_confirmation']),
       );
-      expect(balance.amountImmature, _nano(legacy['amount_immature']));
+      expect(balance.amountImmature, _base(legacy['amount_immature']));
       expect(
         balance.amountCurrentlySpendable,
-        _nano(legacy['amount_currently_spendable']),
+        _base(legacy['amount_currently_spendable']),
       );
-      expect(balance.amountLocked, _nano(legacy['amount_locked']));
+      expect(balance.amountLocked, _base(legacy['amount_locked']));
       expect(balance.amountLocked, greaterThan(BigInt.zero));
     }
   });

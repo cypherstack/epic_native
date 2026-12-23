@@ -1,0 +1,28 @@
+{
+  "written_by": "flutter_libepiccash libepic_cash_wallet.so",
+  "chain": "mainnet",
+  "password": "legacy fixture password",
+  "mnemonic": "churn umbrella soldier cheap only birth spoil ill renew maid ability indoor special pottery friend spy light monitor six alpha excuse dove light miss",
+  "address": "esYTPUfW4dWsM8ub5GoiZV1c2BXzJL2jwoboHwzEbErMogcLdLnj@epicbox.epiccash.com",
+  "balances_min_conf_1": {
+    "last_confirmed_height": 0,
+    "minimum_confirmations": 1,
+    "total": 0.0,
+    "amount_awaiting_finalization": 0.0,
+    "amount_awaiting_confirmation": 0.0,
+    "amount_immature": 0.0,
+    "amount_currently_spendable": 0.0,
+    "amount_locked": 0.0
+  },
+  "balances_min_conf_10": {
+    "last_confirmed_height": 0,
+    "minimum_confirmations": 10,
+    "total": 0.0,
+    "amount_awaiting_finalization": 0.0,
+    "amount_awaiting_confirmation": 0.0,
+    "amount_immature": 0.0,
+    "amount_currently_spendable": 0.0,
+    "amount_locked": 0.0
+  },
+  "transactions": []
+}

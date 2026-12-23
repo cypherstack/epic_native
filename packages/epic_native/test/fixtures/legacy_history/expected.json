@@ -1,0 +1,202 @@
+{
+  "written_by": "flutter_libepiccash libepic_cash_wallet.so",
+  "chain": "usertesting",
+  "password": "legacy fixture password",
+  "mnemonic": "mirror able pull diagram paddle bitter skirt cycle negative liar quantum lecture elite notice click faint meat butter direct height float outer search pudding",
+  "address": "esa1wdbPm4wtBZQM2cnh4ZRvg6QnP8Su1JNk6B7AGthhHnNnNuaQ@epicbox.epiccash.com",
+  "balances_min_conf_1": {
+    "last_confirmed_height": 470,
+    "minimum_confirmations": 1,
+    "total": 6.992,
+    "amount_awaiting_finalization": 1.734,
+    "amount_awaiting_confirmation": 0.0,
+    "amount_immature": 0.0,
+    "amount_currently_spendable": 5.0,
+    "amount_locked": 1.992
+  },
+  "balances_min_conf_10": {
+    "last_confirmed_height": 470,
+    "minimum_confirmations": 10,
+    "total": 6.992,
+    "amount_awaiting_finalization": 1.734,
+    "amount_awaiting_confirmation": 5.0,
+    "amount_immature": 0.0,
+    "amount_currently_spendable": 0.0,
+    "amount_locked": 1.992
+  },
+  "transactions": [
+    {
+      "confirmation_height": 467,
+      "parent_key_id": "0200000000000000000000000000000000",
+      "id": 0,
+      "tx_slate_id": "d82ed5af-84f1-47da-858f-a878d7e15e55",
+      "tx_type": "TxReceived",
+      "creation_ts": "2026-12-23T22:50:33.214739647Z",
+      "confirmation_ts": "2026-12-23T22:50:36.122288415Z",
+      "confirmed": true,
+      "num_inputs": 0,
+      "num_outputs": 1,
+      "amount_credited": "500000000",
+      "amount_debited": "0",
+      "fee": null,
+      "ttl_cutoff_height": null,
+      "messages": {
+        "messages": [
+          {
+            "id": "0",
+            "public_key": "02e3ae5df259b6778366decf826503050ec13856e1953b35a7571edca3cf22f12a",
+            "message": null,
+            "message_sig": null
+          },
+          {
+            "id": "1",
+            "public_key": "02bb11de060a16fa0ce526297ca12b8e244b1b2d59c8655f37e7b42de3d4af7a95",
+            "message": null,
+            "message_sig": null
+          }
+        ]
+      },
+      "stored_tx": null,
+      "kernel_excess": "09d3602f5a0aa385b3ca5dfed14c9a7344e5bbad5f0d9442b92d277c96e0fb200d",
+      "kernel_lookup_min_height": 466,
+      "payment_proof": null,
+      "public_addr": null
+    },
+    {
+      "confirmation_height": 467,
+      "parent_key_id": "0200000000000000000000000000000000",
+      "id": 1,
+      "tx_slate_id": "cc51307e-10b9-41b2-9c73-2b3deeb39071",
+      "tx_type": "TxReceived",
+      "creation_ts": "2026-12-23T22:50:33.851981238Z",
+      "confirmation_ts": "2026-12-23T22:50:36.121823906Z",
+      "confirmed": true,
+      "num_inputs": 0,
+      "num_outputs": 1,
+      "amount_credited": "300000000",
+      "amount_debited": "0",
+      "fee": null,
+      "ttl_cutoff_height": null,
+      "messages": {
+        "messages": [
+          {
+            "id": "0",
+            "public_key": "033349d9d0702a2b9d1bfda9cb6cb5844319450c6e67be0289558a34d6d0ddff91",
+            "message": null,
+            "message_sig": null
+          },
+          {
+            "id": "1",
+            "public_key": "029922c52f1252dedb371ab92e5df66dc7a61d6189b7fee4cdc5615731630ed793",
+            "message": null,
+            "message_sig": null
+          }
+        ]
+      },
+      "stored_tx": null,
+      "kernel_excess": "087ba6b191995c132a120d463c2e5e7f1c8b6f0a648a7e1926b4b66a25ecf132d4",
+      "kernel_lookup_min_height": 466,
+      "payment_proof": null,
+      "public_addr": null
+    },
+    {
+      "confirmation_height": 470,
+      "parent_key_id": "0200000000000000000000000000000000",
+      "id": 2,
+      "tx_slate_id": "c122d0cb-eec2-47e0-8bc3-e5568ff9cff1",
+      "tx_type": "TxSent",
+      "creation_ts": "2026-12-23T22:50:36.174850670Z",
+      "confirmation_ts": "2026-12-23T22:50:38.458056603Z",
+      "confirmed": true,
+      "num_inputs": 1,
+      "num_outputs": 1,
+      "amount_credited": "199200000",
+      "amount_debited": "300000000",
+      "fee": "800000",
+      "ttl_cutoff_height": null,
+      "messages": {
+        "messages": [
+          {
+            "id": "0",
+            "public_key": "03ab1b4250ea64b683131079ebcbf9c52492fbd119d6ae8ad25d2c6de2effe5bcb",
+            "message": "a note from flutter_libepiccash",
+            "message_sig": "675cea3358be3d81fac7b3b0c17ed5f8922edc90d60c9c12b792b93fea1b5440062cb24fff6cdd1dce4a8655911697b471ea2252246b683e9b8135f56cc76fde"
+          },
+          {
+            "id": "1",
+            "public_key": "02f36641cb76c65b9bc3469626b60a4c26d1f3c89ba7eee6db2775101081472900",
+            "message": null,
+            "message_sig": null
+          }
+        ]
+      },
+      "stored_tx": "c122d0cb-eec2-47e0-8bc3-e5568ff9cff1.epictx",
+      "kernel_excess": "08ef858afcc78b6eb72861ab4b937c5dfbc2b0da7eb50c8c6578072b68b19cb86c",
+      "kernel_lookup_min_height": 467,
+      "payment_proof": null,
+      "public_addr": null
+    },
+    {
+      "confirmation_height": null,
+      "parent_key_id": "0200000000000000000000000000000000",
+      "id": 3,
+      "tx_slate_id": "10f44939-1139-4164-b989-c969d9ea18ce",
+      "tx_type": "TxSentCancelled",
+      "creation_ts": "2026-12-23T22:50:38.510516603Z",
+      "confirmation_ts": null,
+      "confirmed": false,
+      "num_inputs": 1,
+      "num_outputs": 1,
+      "amount_credited": "148400000",
+      "amount_debited": "199200000",
+      "fee": "800000",
+      "ttl_cutoff_height": null,
+      "messages": {
+        "messages": [
+          {
+            "id": "0",
+            "public_key": "03f5c37135d080dc8111c81a994fe94aa9292b6477e2169d606b8090cabbfdddbd",
+            "message": "cancelled",
+            "message_sig": "c03e0f1ce6105c1762e9c55a4eb21ab137530ffad05f1726c7a97d16c4cc98563fb4939f07362a0b8dc35a537427088245b1bf6ffc216c81afa3e481f07858f5"
+          }
+        ]
+      },
+      "stored_tx": "10f44939-1139-4164-b989-c969d9ea18ce.epictx",
+      "kernel_excess": "0897fe9e51154f92a797ae6f8cc4138a2cbf36ce3d548ad143074c06ea19a9e990",
+      "kernel_lookup_min_height": 470,
+      "payment_proof": null,
+      "public_addr": null
+    },
+    {
+      "confirmation_height": null,
+      "parent_key_id": "0200000000000000000000000000000000",
+      "id": 4,
+      "tx_slate_id": "588af97c-43f7-4997-b2e9-b967eed95a29",
+      "tx_type": "TxSentCreated",
+      "creation_ts": "2026-12-23T22:50:38.576307330Z",
+      "confirmation_ts": null,
+      "confirmed": false,
+      "num_inputs": 1,
+      "num_outputs": 1,
+      "amount_credited": "173400000",
+      "amount_debited": "199200000",
+      "fee": "800000",
+      "ttl_cutoff_height": null,
+      "messages": {
+        "messages": [
+          {
+            "id": "0",
+            "public_key": "0301a6ab7f765408ee17a69423c3c281dc41efd8714f15f4d9e4017e6ebcaf029c",
+            "message": "unfinished",
+            "message_sig": "6effa1a3ce349f7607d4ed8d832533749f764b9d58188b00393732c8020f55cad45df95e0205f43afd5d1bc8e5d5b7d0647392cbd85b7137ae7fe491cf08f5b4"
+          }
+        ]
+      },
+      "stored_tx": "588af97c-43f7-4997-b2e9-b967eed95a29.epictx",
+      "kernel_excess": "0964efda2623f424ef20080aa3e5c6d8ff06300bbbf1db90c7b46f56ca4efd7392",
+      "kernel_lookup_min_height": 470,
+      "payment_proof": null,
+      "public_addr": null
+    }
+  ]
+}

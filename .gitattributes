@@ -2,5 +2,5 @@
 packages/epic_native/rust/** text eol=lf
 packages/epic_native/dnix.* text eol=lf
 packages/epic_native/flake.* text eol=lf
-# Wallet files written by flutter_libepic's library; never convert them.
+# Wallet files written by flutter_libepiccash's library; never convert them.
 packages/epic_native/test/fixtures/*/wallet/** binary

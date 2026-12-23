@@ -5,7 +5,9 @@
 //   EPIC_NODE_URL=http://127.0.0.1:13413 dart test test/live_node_test.dart
 //
 // EPIC_NODE_NETWORK selects the wallet network (floonet by default; mainnet
-// is allowed only for reading the tip and scanning an empty wallet).
+// is allowed only for reading the tip and scanning an empty wallet). Run
+// the file alone: a process holds wallets of one network at a time, and the
+// other tests use the automated testing network.
 library;
 
 import 'dart:io';
@@ -49,10 +51,7 @@ void main() {
         expect(tip.height, greaterThanOrEqualTo(info.height));
 
         final address = await wallet.getAddress();
-        expect(
-          address.publicKey,
-          startsWith(network == EpicNetwork.mainnet ? 'q' : 'x'),
-        );
+        expect(address.publicKey, hasLength(52));
 
         // The last blocks only: an empty wallet has nothing to find, and
         // this is about the node client.

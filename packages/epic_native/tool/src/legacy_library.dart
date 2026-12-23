@@ -1,4 +1,4 @@
-// flutter_libepic's native library, called the way its Dart code calls it.
+// flutter_libepiccash's native library, called the way its Dart code calls it.
 // tool/legacy_fixture.dart writes the fixtures of test/fixtures with it, and
 // test/legacy_interop_test.dart pays between it and this package.
 import 'dart:convert';
@@ -8,18 +8,22 @@ import 'package:ffi/ffi.dart';
 
 typedef _Str = Pointer<Utf8>;
 
-/// A loaded `libepic_wallet` of flutter_libepic. Its functions take and
-/// return C strings; a wallet is the string its open call returns, and it
+/// A loaded `libepic_cash_wallet` of flutter_libepiccash. Its functions take
+/// and return C strings; a wallet is the string its open call returns, and it
 /// stays open until the process ends.
+///
+/// The library keeps epic_core's chain type at its default, mainnet, whatever
+/// `chain` its config names. On a private chain that only shows in the
+/// maturity of a coinbase, which these wallets never hold.
 final class LegacyEpic {
   /// Loads the library at [path].
   LegacyEpic(String path) : _lib = DynamicLibrary.open(path);
 
   final DynamicLibrary _lib;
 
-  /// Calls [name] with [args]. The library never frees what it returns, and
-  /// neither does this class. Throws a [StateError] with the answer when
-  /// flutter_libepic's own test calls it an error.
+  /// Calls [name] with [args]. The library frees what it returns only when
+  /// asked, and this class does not ask. Throws a [StateError] with the
+  /// answer when it is one of the library's error texts.
   String call(String name, [List<String> args = const []]) {
     final a = [for (final arg in args) arg.toNativeUtf8()];
     final _Str result;
@@ -48,18 +52,18 @@ final class LegacyEpic {
               _Str Function(_Str, _Str, _Str, _Str),
               _Str Function(_Str, _Str, _Str, _Str)
             >(name)(a[0], a[1], a[2], a[3]);
-      case 5:
-        result = _lib
-            .lookupFunction<
-              _Str Function(_Str, _Str, _Str, _Str, _Str),
-              _Str Function(_Str, _Str, _Str, _Str, _Str)
-            >(name)(a[0], a[1], a[2], a[3], a[4]);
       case 6:
         result = _lib
             .lookupFunction<
               _Str Function(_Str, _Str, _Str, _Str, _Str, _Str),
               _Str Function(_Str, _Str, _Str, _Str, _Str, _Str)
             >(name)(a[0], a[1], a[2], a[3], a[4], a[5]);
+      case 8:
+        result = _lib
+            .lookupFunction<
+              _Str Function(_Str, _Str, _Str, _Str, _Str, _Str, _Str, _Str),
+              _Str Function(_Str, _Str, _Str, _Str, _Str, _Str, _Str, _Str)
+            >(name)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
       default:
         throw ArgumentError('$name: ${a.length} arguments');
     }
@@ -85,94 +89,129 @@ final class LegacyEpic {
     'check_node_api_http_addr': nodeUrl,
     'chain': chain,
     'account': 'default',
+    'api_listen_port': 3415,
+    'api_listen_interface': '127.0.0.1',
+  });
+
+  /// The Epicbox config JSON Stack Wallet passes.
+  static String epicboxConfig({
+    String domain = 'epicbox.epiccash.com',
+    int port = 443,
+    bool unsecure = false,
+  }) => jsonEncode({
+    'epicbox_domain': domain,
+    'epicbox_port': port,
+    'epicbox_protocol_unsecure': unsecure,
+    'epicbox_address_index': 0,
   });
 
   /// A new recovery phrase.
-  String newMnemonic() => call('epic_get_mnemonic');
+  String newMnemonic() => call('get_mnemonic');
 
   /// Creates the wallet of [config] and opens it.
   String createWallet(String config, String mnemonic, String password) {
-    call('epic_wallet_init', [config, mnemonic, password, 'wallet']);
-    return call('epic_rust_open_wallet', [config, password]);
+    call('wallet_init', [config, mnemonic, password, 'wallet']);
+    return openWallet(config, password);
   }
 
-  /// The wallet's Epicbox address.
-  String address(String wallet) =>
-      call('epic_rust_get_wallet_address', [wallet, '0']);
+  /// Opens the wallet of [config].
+  String openWallet(String config, String password) =>
+      call('rust_open_wallet', [config, password]);
+
+  /// The wallet's Epicbox address at [index] on the server of
+  /// [epicboxConfig]: `<key>@<domain>`.
+  String address(String wallet, {int index = 0, String? epicboxConfig}) => call(
+    'rust_get_wallet_address',
+    [wallet, '$index', epicboxConfig ?? LegacyEpic.epicboxConfig()],
+  );
 
   /// The transaction log, as the library's JSON.
   List<Map<String, Object?>> transactions(
     String wallet, {
     required bool refresh,
-  }) => (jsonDecode(
-    call('epic_rust_txs_get', [wallet, refresh ? '1' : '0']),
-  ) as List).cast<Map<String, Object?>>();
+  }) =>
+      (jsonDecode(call('rust_txs_get', [wallet, refresh ? '1' : '0'])) as List)
+          .cast<Map<String, Object?>>();
 
-  /// The balances, as the library's JSON: EPIC in doubles.
+  /// The balances, as the library's JSON.
   Map<String, Object?> balances(
     String wallet, {
     required bool refresh,
     required int minimumConfirmations,
   }) => jsonDecode(
-    call('epic_rust_wallet_balances', [
+    call('rust_wallet_balances', [
       wallet,
       refresh ? '1' : '0',
       '$minimumConfirmations',
     ]),
   ) as Map<String, Object?>;
 
-  /// The slate JSON inside [slatepack].
-  String decodeSlatepack(String wallet, String slatepack) =>
-      (jsonDecode(
-            call('epic_rust_decode_slatepack_enhanced', [
-              wallet,
-              slatepack.trim(),
-            ]),
-          ) as Map<String, Object?>)['slate_json']!
-          as String;
+  /// The slate of a `[slate, message]` answer, as JSON text.
+  static String _slateOf(String answer) =>
+      (jsonDecode(answer) as List).first as String;
 
-  /// [slateJson] as a Slatepack that is not encrypted.
-  String encodeSlatepack(String wallet, String slateJson) =>
-      call('epic_rust_encode_slatepack_enhanced', [wallet, slateJson, '']);
+  /// The slate of a create answer: `[inner, message]`, where `inner` is the
+  /// JSON text of `[log entries, slate]`, both JSON text again.
+  static String _createdSlateOf(String answer) =>
+      (jsonDecode(_slateOf(answer)) as List)[1] as String;
 
-  /// Receives the payment a pasted Slatepack starts, the way Stack Wallet
-  /// does: decode, receive, encode the answer. Returns the answer.
-  String receiveSlatepack(String wallet, String slatepack) {
-    final received = jsonDecode(
-      call('epic_rust_tx_receive', [wallet, decodeSlatepack(wallet, slatepack)]),
-    ) as List;
-    final pair = jsonDecode(received[0] as String) as List;
-    return encodeSlatepack(wallet, pair[1] as String);
-  }
-
-  /// Starts a send of [amount] base units and returns its first slate as JSON.
-  String initSend(
+  /// Starts a send of [amount] base units as a slate and returns it.
+  String createSlate(
     String wallet, {
     required int amount,
-    String message = '',
+    String note = '',
     int minimumConfirmations = 1,
-  }) => call('epic_rust_tx_init', [
-    wallet,
-    '0',
-    '$minimumConfirmations',
-    message,
-    '$amount',
-  ]);
-
-  /// Finalizes and broadcasts with the answer in [slatepack].
-  void finalizeSlatepack(String wallet, String slatepack) => call(
-    'epic_rust_tx_finalize',
-    [wallet, decodeSlatepack(wallet, slatepack)],
+  }) => _createdSlateOf(
+    call('rust_create_tx', [
+      wallet,
+      '$amount',
+      '',
+      '0',
+      epicboxConfig(),
+      '$minimumConfirmations',
+      note,
+      '1',
+    ]),
   );
 
+  /// Sends [amount] base units to the Epicbox [address] over the server of
+  /// [epicboxConfig] and returns the posted slate.
+  String sendEpicbox(
+    String wallet, {
+    required int amount,
+    required String address,
+    required String epicboxConfig,
+    String note = '',
+    int minimumConfirmations = 1,
+  }) => _createdSlateOf(
+    call('rust_create_tx', [
+      wallet,
+      '$amount',
+      address,
+      '0',
+      epicboxConfig,
+      '$minimumConfirmations',
+      note,
+      '0',
+    ]),
+  );
+
+  /// Receives the payment [slateJson] starts and returns the answer.
+  String receive(String wallet, String slateJson) =>
+      _slateOf(call('rust_tx_receive', [wallet, slateJson]));
+
+  /// Finalizes and broadcasts with the answer in [slateJson].
+  String finalize(String wallet, String slateJson) =>
+      _slateOf(call('rust_tx_finalize', [wallet, slateJson]));
+
   /// Sends [amount] base units to the wallet listening at [url].
-  void sendHttp(
+  String sendHttp(
     String wallet, {
     required int amount,
     required String url,
     String message = '',
     int minimumConfirmations = 1,
-  }) => call('epic_rust_tx_send_http', [
+  }) => call('rust_tx_send_http', [
     wallet,
     '0',
     '$minimumConfirmations',
@@ -183,5 +222,16 @@ final class LegacyEpic {
 
   /// Cancels the transaction with [slateId].
   void cancel(String wallet, String slateId) =>
-      call('epic_rust_tx_cancel', [wallet, slateId]);
+      call('rust_tx_cancel', [wallet, slateId]);
+
+  /// Starts the wallet's Epicbox listener on the server of [epicboxConfig].
+  /// It runs until the process ends.
+  void startListener(String wallet, String epicboxConfig) {
+    final a = [wallet.toNativeUtf8(), epicboxConfig.toNativeUtf8()];
+    _lib.lookupFunction<
+      Pointer<Void> Function(_Str, _Str),
+      Pointer<Void> Function(_Str, _Str)
+    >('rust_epicbox_listener_start')(a[0], a[1]);
+    a.forEach(calloc.free);
+  }
 }
