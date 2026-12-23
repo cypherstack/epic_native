@@ -18,32 +18,33 @@ default = []
 # Exports epic_test_panic, epic_test_create_wallet and epic_test_mine_blocks
 # (an in-process chain via impls::test_framework). Never in release builds;
 # the nm gate checks that.
-test-utils = []
+test-utils = ["dep:epic_core"]
 
 [dependencies]
-# epic-wallet 5.3.4 from the silent branch of github.com/cypherstack/epic-wallet
-# and epic-node 5.3.7 from github.com/cypherstack/epic-node: the revisions
-# flutter_libepic locked, so a wallet it wrote is read by the same code.
-epic_wallet_api = { git = "https://github.com/cypherstack/epic-wallet", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
-epic_wallet_impls = { git = "https://github.com/cypherstack/epic-wallet", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
-epic_wallet_libwallet = { git = "https://github.com/cypherstack/epic-wallet", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
-epic_wallet_config = { git = "https://github.com/cypherstack/epic-wallet", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
-epic_wallet_util = { git = "https://github.com/cypherstack/epic-wallet", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
-epic_wallet_controller = { git = "https://github.com/cypherstack/epic-wallet", rev = "48c9738c8c36f2a4596d2458bf2274f6aa4fffc6" }
-epic_core = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_keychain = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_chain = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_store = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_util = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
+# epic-wallet from github.com/cypherstack/epic-wallet at the revision
+# flutter_libepiccash locked, so a wallet it wrote is read by the same code.
+# The node crates (epic_core, epic_keychain, epic_util, epic_chain) are
+# reached through epic_wallet_util, which re-exports the copies the wallet
+# crates link.
+epic_wallet_api = { git = "https://github.com/cypherstack/epic-wallet", rev = "56eabddd34acba6ef3f4f360909242ed96f4e7ae" }
+epic_wallet_impls = { git = "https://github.com/cypherstack/epic-wallet", rev = "56eabddd34acba6ef3f4f360909242ed96f4e7ae" }
+epic_wallet_libwallet = { git = "https://github.com/cypherstack/epic-wallet", rev = "56eabddd34acba6ef3f4f360909242ed96f4e7ae" }
+epic_wallet_config = { git = "https://github.com/cypherstack/epic-wallet", rev = "56eabddd34acba6ef3f4f360909242ed96f4e7ae" }
+epic_wallet_util = { git = "https://github.com/cypherstack/epic-wallet", rev = "56eabddd34acba6ef3f4f360909242ed96f4e7ae" }
+# Only with test-utils, for one feature: the test chain mines foundation
+# blocks, and epic_core carries the foundation tables only with
+# embedded-foundation. It names the fork that the patch at the end of this
+# file puts in place of epic-wallet's epic_core, so it is that same crate.
+epic_core = { git = "https://github.com/cypherstack/epic.git", branch = "fix/randomx-v0.2.0-api", optional = true, features = ["embedded-foundation"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
-# Same major versions the wallet crates use, so nothing is duplicated
-# (libwallet's slate ids are uuid 0.8, its Slatepack keys ed25519-dalek 1).
-uuid = { version = "0.8", features = ["serde", "v4"] }
-ed25519-dalek = "1.0.0-pre.4"
+uuid = { version = "1", features = ["serde", "v4"] }
 rand = "0.6"
 url = "2"
+# The websocket client epic-wallet links, for this crate's own Epicbox
+# connection (src/epicbox.rs).
+tungstenite = { version = "0.21", features = ["native-tls"] }
 zeroize = "1"
 
 # We never call openssl ourselves. Built from source where native-tls uses
@@ -57,7 +58,7 @@ tempfile = "3"
 
 [build-dependencies]
 # The newest cbindgen whose own dependencies resolve without moving a crate
-# the wallet code links (serde, indexmap) off flutter_libepic's locked version.
+# the wallet code links (serde, indexmap) off flutter_libepiccash's locked version.
 cbindgen = "0.26"
 
 # A single-crate workspace: keeps cargo from looking for a parent workspace
@@ -75,35 +76,24 @@ incremental = false
 # host that ran a different number of jobs.
 codegen-units = 1
 
-# The wallet crates name the epicproject repositories; these are the forks
-# and revisions flutter_libepic built with.
+# The patches flutter_libepiccash built with. epic-wallet names branches for
+# the node crates (master of EpicCash/epic), for secp256k1 and for RandomX,
+# and a patch of such a source has to name a branch too, or cargo drops the
+# locked commits of the whole source. So the commits are held by Cargo.lock,
+# as they were in flutter_libepiccash, and every build passes --locked:
+#   EpicCash/epic master                         5f5e907a6da78407633ef8a5f04596a8e4b56730
+#   cypherstack/epic fix/randomx-v0.2.0-api      21ac1683e9df755bf737624f8550e2f618c5d78b
+#   cypherstack/randomx-rust                     f030c36ab6ab8a8f5f69c3bb5a850f1464e10b5e
+#   EpicCash/rust-secp256k1-zkp master           e5ee7524f144b9d5fbc6c8a11c0f4967d474ec40
+#   i1skn/lmdb-rs                                54c9c0fe4e9371e8fb76593023c72150858f376f
 [patch.crates-io]
-liblmdb-sys = { git = "https://github.com/i1skn/lmdb-rs", rev = "54c9c0fe4e9371e8fb76593023c72150858f376f" }
+liblmdb-sys = { git = "https://github.com/i1skn/lmdb-rs" }
 
-[patch."https://github.com/epicproject/rust-libp2p"]
-epic-libp2p = { git = "https://github.com/cypherstack/rust-libp2p", rev = "9b7d8016a00a0facb908b51b1087d6a8f2f6a6a4" }
+[patch."https://github.com/EpicCash/randomx-rust.git"]
+randomx = { git = "https://github.com/cypherstack/randomx-rust" }
 
-[patch."https://github.com/epicproject/wagyu-ethereum"]
-epic-wagyu-ethereum = { git = "https://github.com/cypherstack/wagyu-ethereum", rev = "d3e805a6220c04420104a98ab744b9b5c52d117c" }
-
-[patch."https://github.com/epicproject/rust-bch"]
-epic-bch = { git = "https://github.com/cypherstack/rust-bch", rev = "b4c4465577c73dfeb444d45effabbd2ffc5b8fd8" }
-
-[patch."https://github.com/epicproject/wagyu-model"]
-epic-wagyu-model = { git = "https://github.com/cypherstack/wagyu-model", rev = "d7a743a1470ccaa355567bc11f0382f47af28ad8" }
-
-[patch."https://github.com/epicproject/rust-web3"]
-epic-web3 = { git = "https://github.com/cypherstack/rust-web3", rev = "b1a79773d3b65fa9425b30880efab33d86788682" }
-
-[patch."https://github.com/epicproject/librustzcash"]
-epic-zcash_primitives = { git = "https://github.com/cypherstack/librustzcash", rev = "79c16a98f3d233b3c3ac363aa2c58591e67dcb60" }
-
-[patch."https://github.com/epicproject/epic-node"]
-epic_api = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_chain = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_core = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_keychain = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_p2p = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_store = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_util = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
-epic_pool = { git = "https://github.com/cypherstack/epic-node", rev = "0dae1d5a4a1a8665bad432f774ca0f0f5277ec7e" }
+# The fork whose RandomX calls match randomx-rust above.
+[patch."https://github.com/EpicCash/epic.git"]
+epic_core = { git = "https://github.com/cypherstack/epic.git", branch = "fix/randomx-v0.2.0-api" }
+epic_util = { git = "https://github.com/cypherstack/epic.git", branch = "fix/randomx-v0.2.0-api" }
+epic_keychain = { git = "https://github.com/cypherstack/epic.git", branch = "fix/randomx-v0.2.0-api" }

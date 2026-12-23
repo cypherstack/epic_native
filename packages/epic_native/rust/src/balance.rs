@@ -6,7 +6,7 @@ use epic_wallet_libwallet::api_impl::owner;
 use epic_wallet_libwallet::NodeClient;
 use serde::Serialize;
 
-use crate::config::{chain_type_from_u8, check_tip_height, enter_chain_type, NodeSettings};
+use crate::config::{chain_type_from_u8, check_tip_height, NodeSettings};
 use crate::error::{
     json_u64, read_opt_nonempty, read_str, to_json, EpicError, EpicErrorCode, EpicFfiResult,
 };
@@ -22,7 +22,6 @@ struct BalanceOut {
     amount_immature: u64,
     amount_currently_spendable: u64,
     amount_locked: u64,
-    amount_reverted: u64,
     refreshed_from_node: bool,
 }
 
@@ -51,7 +50,7 @@ pub extern "C" fn epic_wallet_get_chain_height(handle: u64) -> EpicFfiResult {
         let session = get_session(handle)?;
         session.require_network()?;
         let client = session.node_client()?;
-        let (height, hash, _) = client.get_chain_tip().map_err(node_error)?;
+        let (height, hash) = client.get_chain_tip().map_err(node_error)?;
         to_json(&TipOut { height, hash })
     }
 }
@@ -85,16 +84,16 @@ pub extern "C" fn epic_wallet_get_balance(
             amount_immature: json_u64(info.amount_immature),
             amount_currently_spendable: json_u64(info.amount_currently_spendable),
             amount_locked: json_u64(info.amount_locked),
-            amount_reverted: json_u64(info.amount_reverted),
             refreshed_from_node: refreshed,
         })
     }
 }
 
-/// Checks a node without a wallet: `get_version`, then `get_tip`, as a
-/// wallet on `network` (0 mainnet, 1 floonet, 2 user testing, 3 automated
-/// testing) would ask. Returns
-/// `{"node_version", "block_header_version", "height", "hash"}`.
+/// Checks a node without a wallet: `get_version`, then `get_tip`. Returns
+/// `{"node_version", "block_header_version", "height", "hash"}`. `network`
+/// (0 mainnet, 1 floonet, 2 user testing, 3 automated testing) is checked
+/// to be one of the four and otherwise unused: the two requests are the
+/// same on every network.
 // # Safety
 // Every pointer argument must be NULL or point to a NUL-terminated string
 // that stays valid and unchanged until the call returns.
@@ -105,7 +104,7 @@ pub unsafe extern "C" fn epic_node_test_connection(
     network: u8,
 ) -> EpicFfiResult {
     ffi_guard! {
-        enter_chain_type(chain_type_from_u8(network)?);
+        chain_type_from_u8(network)?;
         let url = read_str(&node_url, "node_url")?;
         let secret = read_opt_nonempty(&api_secret, "api_secret")?;
         let settings = NodeSettings::new(url, secret, true)?;
@@ -113,7 +112,7 @@ pub unsafe extern "C" fn epic_node_test_connection(
         let version = client.get_version_info().ok_or_else(|| {
             node_error("the node did not answer get_version (offline, wrong URL or wrong API secret)")
         })?;
-        let (height, hash, _) = client.get_chain_tip().map_err(node_error)?;
+        let (height, hash) = client.get_chain_tip().map_err(node_error)?;
         check_tip_height(height).map_err(node_error)?;
         to_json(&NodeTestOut {
             node_version: version.node_version,

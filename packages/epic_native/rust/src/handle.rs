@@ -15,24 +15,27 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
-use epic_core::global::{self, ChainTypes};
-use epic_keychain::ExtKeychain;
-use epic_util::secp::key::SecretKey;
 use epic_wallet_config::EPIC_WALLET_DIR;
 use epic_wallet_impls::DefaultLCProvider;
 use epic_wallet_libwallet::WalletInst;
+use epic_wallet_util::epic_core::global::ChainTypes;
+use epic_wallet_util::epic_keychain::ExtKeychain;
+use epic_wallet_util::epic_util::secp::key::SecretKey;
 use zeroize::Zeroize;
 
-use crate::config::{FfiNodeClient, NodeSettings};
+use crate::config::{FfiNodeClient, NetworkLease, NodeSettings};
 use crate::error::{EpicError, EpicErrorCode};
 
 /// Lifecycle provider of every wallet in this crate.
 pub type WalletLc = DefaultLCProvider<'static, FfiNodeClient, ExtKeychain>;
 
 /// The one concrete wallet type. libwallet's owner functions take exactly
-/// this shape (`Arc<epic_util::Mutex<Box<dyn WalletInst>>>`).
-pub type WalletInstance =
-    Arc<epic_util::Mutex<Box<dyn WalletInst<'static, WalletLc, FfiNodeClient, ExtKeychain>>>>;
+/// this shape (`Arc<epic_wallet_util::epic_util::Mutex<Box<dyn WalletInst>>>`).
+pub type WalletInstance = Arc<
+    epic_wallet_util::epic_util::Mutex<
+        Box<dyn WalletInst<'static, WalletLc, FfiNodeClient, ExtKeychain>>,
+    >,
+>;
 
 /// Bits of `ScanState::flags`.
 const SCANNING: u8 = 1;
@@ -107,11 +110,19 @@ pub struct WalletSession {
     /// opened. The directory lease is keyed by `dir_key()`, not by this path.
     pub data_dir: PathBuf,
     pub node: Mutex<NodeSettings>,
+    /// Held by a send over Epicbox from before its slate is posted until
+    /// its inputs are locked, and by the listener while it finalizes an
+    /// answer. An answer that comes back at once is then not finalized
+    /// before the send it answers is recorded.
+    pub(crate) epicbox_send: Mutex<()>,
     /// In-process chain of a wallet made by `epic_test_create_wallet`.
     #[cfg(feature = "test-utils")]
     pub(crate) test_chain: Option<Arc<crate::test_support::TestChain>>,
-    /// Declared last so it is dropped after everything above.
+    /// Declared after everything that uses the wallet, so it is dropped
+    /// after the backend has closed.
     _lease: DirLease,
+    /// Keeps the process on this wallet's network.
+    _network: NetworkLease,
 }
 
 impl WalletSession {
@@ -122,6 +133,7 @@ impl WalletSession {
         keychain_mask: Option<SecretKey>,
         node: NodeSettings,
         lease: DirLease,
+        network: NetworkLease,
     ) -> Self {
         WalletSession {
             handle,
@@ -131,9 +143,11 @@ impl WalletSession {
             scan_state: ScanState::default(),
             data_dir: lease.path().to_path_buf(),
             node: Mutex::new(node),
+            epicbox_send: Mutex::new(()),
             #[cfg(feature = "test-utils")]
             test_chain: None,
             _lease: lease,
+            _network: network,
         }
     }
 
@@ -244,15 +258,14 @@ where
     handle
 }
 
-/// Clones the session out of the registry, releases the lock and sets this
-/// thread's chain type to the wallet's.
+/// Clones the session out of the registry and releases the lock. The
+/// process is on the wallet's network for as long as the session lives:
+/// it holds a `NetworkLease`.
 pub fn get_session(handle: u64) -> Result<Arc<WalletSession>, EpicError> {
-    let session = lookup_session(handle).ok_or_else(|| invalid_handle(handle))?;
-    global::set_local_chain_type(session.chain_type);
-    Ok(session)
+    lookup_session(handle).ok_or_else(|| invalid_handle(handle))
 }
 
-/// Registry lookup without touching the chain type.
+/// Registry lookup.
 pub(crate) fn lookup_session(handle: u64) -> Option<Arc<WalletSession>> {
     if handle == 0 {
         return None;
@@ -498,7 +511,8 @@ mod tests {
         assert!(refuse_symlinked_data_dir(missing.to_str().unwrap()).is_ok());
         let decoy = root.path().join("decoy");
         std::fs::create_dir(&decoy).unwrap();
-        std::os::unix::fs::symlink(real.join(EPIC_WALLET_DIR), decoy.join(EPIC_WALLET_DIR)).unwrap();
+        std::os::unix::fs::symlink(real.join(EPIC_WALLET_DIR), decoy.join(EPIC_WALLET_DIR))
+            .unwrap();
         let e = refuse_symlinked_data_dir(decoy.to_str().unwrap()).unwrap_err();
         assert_eq!(e.code, EpicErrorCode::InvalidArgument);
         // A link higher up the path is not the data directory itself.

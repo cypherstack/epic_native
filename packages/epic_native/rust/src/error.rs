@@ -7,8 +7,8 @@ use std::fmt;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use epic_util::ZeroingString;
 use epic_wallet_libwallet::Error as LibwalletError;
+use epic_wallet_util::epic_util::ZeroingString;
 use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroize;
@@ -138,9 +138,7 @@ impl From<LibwalletError> for EpicError {
                     }),
                 );
             }
-            LibwalletError::Fee(_)
-            | LibwalletError::TooLargeSlate(_)
-            | LibwalletError::AmountMismatch { .. } => C::Transaction,
+            LibwalletError::Fee(_) => C::Transaction,
             LibwalletError::WalletSeedExists(_) => C::WalletExists,
             LibwalletError::WalletSeedDoesntExist => C::WalletNotFound,
             LibwalletError::WalletSeedDecryption => C::InvalidPassword,
@@ -152,49 +150,53 @@ impl From<LibwalletError> for EpicError {
             LibwalletError::Lifecycle(_)
             | LibwalletError::KeychainDoesntExist
             | LibwalletError::InvalidKeychainMask => C::Lifecycle,
-            // owner::cancel_tx refuses to cancel when it cannot reach the node.
-            LibwalletError::Node(_)
-            | LibwalletError::NodeNotReady
-            | LibwalletError::NodeUrlIsEmpty
+            // What HTTPNodeClient answers with. owner::cancel_tx refuses to
+            // cancel when it cannot reach the node.
+            LibwalletError::Node
+            | LibwalletError::NodeStatus(_)
             | LibwalletError::ClientCallback(_)
+            | LibwalletError::Unauthorized
+            | LibwalletError::NotFound
+            | LibwalletError::BadRequest(_)
+            | LibwalletError::InternalServerError(_)
             | LibwalletError::TransactionCancellationError(_) => C::Node,
-            LibwalletError::Hyper(_) | LibwalletError::Uri => C::Http,
-            LibwalletError::IO(_) => C::Io,
+            LibwalletError::Hyper
+            | LibwalletError::Uri
+            | LibwalletError::WalletComms(_)
+            | LibwalletError::RequestError(_)
+            | LibwalletError::HttpError(..)
+            | LibwalletError::ClosedListener(_)
+            | LibwalletError::EpicboxReconnectLimit => C::Http,
+            LibwalletError::StdIO(_) | LibwalletError::IOError(_) => C::Io,
             LibwalletError::Format(_) => C::Json,
-            LibwalletError::SlateVersionParse(_)
-            | LibwalletError::SlateSer(_)
-            | LibwalletError::SlateDeser(_)
+            LibwalletError::SlateVersionParse
+            | LibwalletError::SlateSer
+            | LibwalletError::SlateDeser
             | LibwalletError::SlateVersion(_)
-            | LibwalletError::SlateValidation(_)
-            | LibwalletError::SlateTransactionRequired
-            | LibwalletError::SlateInvalidDowngrade(_)
-            | LibwalletError::Compatibility(_)
-            | LibwalletError::UnknownKernelFeatures(_)
-            | LibwalletError::InvalidKernelFeatures(_)
-            | LibwalletError::SlatepackDecodeError(_)
-            | LibwalletError::SlatepackEncodeError(_) => C::Slate,
-            LibwalletError::TransactionDoesntExist(_) => C::NotFound,
+            | LibwalletError::Compatibility(_) => C::Slate,
+            // NotFoundErr is the store's, e.g. no transaction context for a
+            // slate that is unknown or already finalized.
+            LibwalletError::TransactionDoesntExist(_) | LibwalletError::NotFoundErr(_) => {
+                C::NotFound
+            }
             LibwalletError::DuplicateTransactionId
             | LibwalletError::TransactionNotCancellable(_)
             | LibwalletError::TransactionDumpError(_)
             | LibwalletError::TransactionAlreadyConfirmed
             | LibwalletError::TransactionAlreadyReceived(_)
-            | LibwalletError::TransactionWithSameOffsetAlreadyReceived(_)
-            | LibwalletError::TransactionWasCancelled(_)
             | LibwalletError::TransactionBuildingNotCompleted(_)
             | LibwalletError::TransactionExpired
             | LibwalletError::Transaction(_)
-            | LibwalletError::LibTX(_)
-            | LibwalletError::StoredTransactionError(_) => C::Transaction,
+            | LibwalletError::LibTX(_) => C::Transaction,
             LibwalletError::AddressDecoding(_)
-            | LibwalletError::OnionV3Address(_)
             | LibwalletError::ED25519Key(_)
-            | LibwalletError::ProofableAddressParsingError(_)
-            | LibwalletError::PaymentProofAddress(_) => C::InvalidAddress,
-            // epic_store's NotFoundErr, e.g. no transaction context for a
-            // slate that is unknown or already finalized.
-            LibwalletError::Backend(msg) if msg.starts_with("DB Not Found Error") => C::NotFound,
-            LibwalletError::UnknownAccountLabel(_) | LibwalletError::AccountLabelNotExists(_) => {
+            | LibwalletError::EpicboxAddressParsingError(_)
+            | LibwalletError::InvalidBase58Character(..)
+            | LibwalletError::InvalidBase58Length
+            | LibwalletError::InvalidBase58Checksum
+            | LibwalletError::InvalidBase58Version
+            | LibwalletError::InvalidBase58Key => C::InvalidAddress,
+            LibwalletError::UnknownAccountLabel(_) | LibwalletError::ArgumentError(_) => {
                 C::InvalidArgument
             }
             _ => C::Internal,
@@ -207,25 +209,24 @@ impl From<epic_wallet_impls::Error> for EpicError {
     fn from(e: epic_wallet_impls::Error) -> Self {
         use epic_wallet_impls::Error as E;
         use EpicErrorCode as C;
+        let e = match e {
+            E::LibWallet(inner) => return inner.into(),
+            other => other,
+        };
         let message = e.to_string();
         let code = match e {
             E::WalletSeedExists(_) => C::WalletExists,
             E::WalletSeedDoesntExist | E::WalletDoesntExist(..) => C::WalletNotFound,
-            E::Encryption(_) => C::InvalidPassword,
-            E::Mnemonic(_) => C::InvalidMnemonic,
+            E::Encryption => C::InvalidPassword,
+            E::Mnemonic => C::InvalidMnemonic,
             E::ArgumentError(_) => C::InvalidArgument,
-            E::OnionV3Address(_)
-            | E::NotOnion(_)
-            | E::AddressGenericError(_)
-            | E::UnknownAddressType(_)
-            | E::HttpsAddressParsingError(_) => C::InvalidAddress,
+            E::ED25519Key(_) | E::NotOnion(_) => C::InvalidAddress,
             E::IO(_) => C::Io,
             E::Format(_) => C::Json,
-            E::WalletComms(_)
-            | E::ClientCallback(_)
-            | E::ClosedListener(_)
-            | E::EpicboxGenericError(_)
-            | E::EpicboxInvalidRespose(_) => C::Http,
+            E::EpicboxTungstenite(_)
+            | E::NoListener(_)
+            | E::EpicboxWebsocketAbnormalTermination
+            | E::EpicboxReceiveTx(_) => C::Http,
             _ => C::Internal,
         };
         EpicError::new(code, message)
@@ -310,7 +311,9 @@ impl EpicFfiResult {
                 Err(e) => {
                     let mut bytes = e.into_vec();
                     bytes.zeroize();
-                    return Self::err(&EpicError::internal("result contained an interior NUL byte"));
+                    return Self::err(&EpicError::internal(
+                        "result contained an interior NUL byte",
+                    ));
                 }
             },
         };
@@ -553,7 +556,8 @@ mod tests {
         assert!(data.is_none() && err.is_none());
 
         let (code, data, err) = take(guard(|| {
-            Err(EpicError::new(EpicErrorCode::Node, "down").with_details(serde_json::json!({"x": 1})))
+            Err(EpicError::new(EpicErrorCode::Node, "down")
+                .with_details(serde_json::json!({"x": 1})))
         }));
         assert_eq!(code, EpicErrorCode::Node as i32);
         assert!(data.is_none());
@@ -612,17 +616,24 @@ mod tests {
     fn transaction_error_mapping() {
         let e: EpicError = LibwalletError::TransactionCancellationError("no node").into();
         assert_eq!(e.code, EpicErrorCode::Node);
-        let e: EpicError = LibwalletError::SlateValidation("bad".into()).into();
+        let e: EpicError = LibwalletError::SlateDeser.into();
         assert_eq!(e.code, EpicErrorCode::Slate);
-        let e: EpicError = LibwalletError::SlatepackDecodeError("bad".into()).into();
+        let e: EpicError = LibwalletError::SlateVersion(9).into();
         assert_eq!(e.code, EpicErrorCode::Slate);
         let e: EpicError = LibwalletError::TransactionExpired.into();
         assert_eq!(e.code, EpicErrorCode::Transaction);
-        let e: EpicError =
-            LibwalletError::Backend("DB Not Found Error: Slate id: [1]".into()).into();
+        // No transaction context for a slate that is unknown or already
+        // finalized.
+        let e: EpicError = LibwalletError::NotFoundErr("Slate id: [1]".into()).into();
         assert_eq!(e.code, EpicErrorCode::NotFound);
-        let e: EpicError = LibwalletError::Backend("LMDB error: x".into()).into();
+        let e: EpicError = LibwalletError::Backend("x".into()).into();
         assert_eq!(e.code, EpicErrorCode::Internal);
+        let e: EpicError = LibwalletError::EpicboxAddressParsingError("x".into()).into();
+        assert_eq!(e.code, EpicErrorCode::InvalidAddress);
+        let e: EpicError = epic_wallet_impls::Error::LibWallet(LibwalletError::Node).into();
+        assert_eq!(e.code, EpicErrorCode::Node);
+        let e: EpicError = epic_wallet_impls::Error::Mnemonic.into();
+        assert_eq!(e.code, EpicErrorCode::InvalidMnemonic);
     }
 
     #[test]

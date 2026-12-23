@@ -73,16 +73,21 @@ void epic_string_free(char *ptr);
 
 /*
  Validates `address` for `network` (0 mainnet, 1 floonet, 2 user testing,
- 3 automated testing) and returns `{"kind", "address", "public_key"}`.
- `kind` is "epicbox" or "http".
+ 3 automated testing) and returns `{"kind", "address", "public_key",
+ "domain", "port"}`. `kind` is "epicbox" or "http".
+
+ epic-wallet reads the network from one value per process, so an Epicbox
+ address is refused with NotSupported while a wallet of another network
+ is open. An http(s) URL does not depend on the network.
  */
 struct EpicFfiResult epic_address_validate(const char *address, uint8_t network);
 
 /*
- Returns `{"epicbox_address", "public_key"}`: the wallet's Epicbox address
- (`epicbox://<public_key>`, without a domain) and the key alone.
+ Returns `{"public_key", "index"}`: the public key of the wallet's Epicbox
+ address at derivation `index`. The address is `<public_key>@<domain>` for
+ the Epicbox server the wallet listens on; a listener uses index 0.
  */
-struct EpicFfiResult epic_wallet_get_address(uint64_t handle);
+struct EpicFfiResult epic_wallet_get_address(uint64_t handle, uint32_t index);
 
 /*
  Returns `{"height": u64, "hash": String}` from the wallet's node.
@@ -93,26 +98,27 @@ struct EpicFfiResult epic_wallet_get_chain_height(uint64_t handle);
  Returns every `WalletInfo` amount in base units plus `refreshed_from_node`.
  */
 struct EpicFfiResult epic_wallet_get_balance(uint64_t handle,
-                                           bool refresh_from_node,
-                                           uint64_t min_confirms);
+                                             bool refresh_from_node,
+                                             uint64_t min_confirms);
 
 /*
- Checks a node without a wallet: `get_version`, then `get_tip`, as a
- wallet on `network` (0 mainnet, 1 floonet, 2 user testing, 3 automated
- testing) would ask. Returns
- `{"node_version", "block_header_version", "height", "hash"}`.
+ Checks a node without a wallet: `get_version`, then `get_tip`. Returns
+ `{"node_version", "block_header_version", "height", "hash"}`. `network`
+ (0 mainnet, 1 floonet, 2 user testing, 3 automated testing) is checked
+ to be one of the four and otherwise unused: the two requests are the
+ same on every network.
  */
 struct EpicFfiResult epic_node_test_connection(const char *node_url,
-                                             const char *api_secret,
-                                             uint8_t network);
+                                               const char *api_secret,
+                                               uint8_t network);
 
 /*
  Creates a wallet in `<wallet_dir>/wallet_data` and opens it. `mnemonic`
  may be NULL to generate a new 24-word seed. Returns `{"handle": u64}`.
  */
 struct EpicFfiResult epic_wallet_create(const char *config_json,
-                                      const char *mnemonic,
-                                      const char *password);
+                                        const char *mnemonic,
+                                        const char *password);
 
 /*
  Opens an existing wallet. Returns `{"handle": u64}`.
@@ -146,8 +152,8 @@ struct EpicFfiResult epic_wallet_delete(const char *wallet_dir, uint64_t handle)
  Re-encrypts `wallet.seed` with a new password.
  */
 struct EpicFfiResult epic_wallet_change_password(uint64_t handle,
-                                               const char *old_pw,
-                                               const char *new_pw);
+                                                 const char *old_pw,
+                                                 const char *new_pw);
 
 /*
  Returns `{"mnemonic": "<words>"}` after checking the password.
@@ -161,9 +167,9 @@ struct EpicFfiResult epic_wallet_get_mnemonic(uint64_t handle, const char *passw
  contact the node or send over HTTP then fails with Node at once.
  */
 struct EpicFfiResult epic_wallet_update_network(uint64_t handle,
-                                              const char *node_url,
-                                              const char *api_secret,
-                                              bool network_enabled);
+                                                const char *node_url,
+                                                const char *api_secret,
+                                                bool network_enabled);
 
 /*
  Returns `{"mnemonic": "<words>"}` with 12, 15, 18, 21 or 24 new words.
@@ -177,20 +183,27 @@ struct EpicFfiResult epic_mnemonic_generate(uint32_t word_count);
 struct EpicFfiResult epic_mnemonic_validate(const char *mnemonic);
 
 /*
- Starts the Epicbox listener for a wallet and returns
- `{"listener_id", "handle"}` at once; `epic_listener_status` tells when it
- is running. `epicbox_domain` may be NULL or empty for epicbox.epic.mw and
- `epicbox_port` 0 for 443. A listener that has ended is replaced. While one
- is starting, running or stopping, a start is refused with WalletBusy,
- whose details hold its `listener_id` and `handle`: stop that one first.
+ Starts the wallet's Epicbox listener and returns
+ `{"listener_id", "handle", "address"}` at once; `epic_listener_status`
+ tells when it is running. `epicbox_domain` may be NULL or empty for
+ epicbox.epiccash.com, and `epicbox_port` 0 for the default port, which
+ is 443, or 80 when `epicbox_protocol_unsecure` picks `ws://` over
+ `wss://`. The listener subscribes to the wallet's address at index 0.
+ A listener of the wallet that has ended is replaced. While one is
+ starting, running or stopping, a start is refused with WalletBusy, whose
+ details hold its `listener_id` and `handle`: stop that one first.
  */
-struct EpicFfiResult epic_listener_start(uint64_t handle, const char *epicbox_domain, uint16_t epicbox_port);
+struct EpicFfiResult epic_listener_start(uint64_t handle,
+                                         const char *epicbox_domain,
+                                         uint16_t epicbox_port,
+                                         bool epicbox_protocol_unsecure);
 
 /*
- Returns `{"listener_id", "handle"}` of the registered listener, both
- null when there is none.
+ Returns `{"listener_id", "handle", "address"}` of the listener
+ registered for a wallet, all null when there is none. A listener that
+ has ended stays registered until it is stopped or replaced.
  */
-struct EpicFfiResult epic_listener_current(void);
+struct EpicFfiResult epic_listener_current(uint64_t handle);
 
 /*
  Returns `{"status"}` of a listener: "starting", "running", "stopping"
@@ -200,12 +213,12 @@ struct EpicFfiResult epic_listener_current(void);
 struct EpicFfiResult epic_listener_status(uint64_t listener_id);
 
 /*
- Stops a listener and waits up to ten seconds for its broker thread to
- exit. Returns `{"stopped", "error"}`. When `stopped` is true the
- listener is gone, and `error` is why it ended if it ended on its own. An
- id that is no longer registered reports stopped. When `stopped` is false
- the listener is still stopping, stays registered, and the call can be
- repeated.
+ Stops a listener and waits up to ten seconds for its thread to end.
+ Returns `{"stopped", "error"}`. When `stopped` is true the listener is
+ gone, and `error` is why it ended if it ended on its own. An id that is
+ no longer registered reports stopped. When `stopped` is false the
+ listener is still stopping (it is in the middle of a slate), stays
+ registered, and the call can be repeated.
  */
 struct EpicFfiResult epic_listener_stop(uint64_t listener_id);
 
@@ -223,40 +236,19 @@ struct EpicFfiResult epic_init_logs(const char *log_level);
  */
 struct EpicFfiResult epic_wallet_scan(uint64_t handle, uint64_t start_height, uint64_t block_count);
 
-/*
- Encodes slate JSON as a slatepack. `recipient` is NULL or empty for a
- plain slatepack, or the recipient's ed25519 public key as 64 hex
- characters for an encrypted one, which needs a wallet `handle`.
- `network` is used when `handle` is 0. Returns
- `{"slatepack", "is_encrypted"}`.
- */
-struct EpicFfiResult epic_slatepack_encode(uint64_t handle,
-                                         uint8_t network,
-                                         const char *slate_json,
-                                         const char *recipient);
-
-/*
- Decodes a slatepack. An encrypted one needs the `handle` of the wallet
- it was made for; `network` is used when `handle` is 0. Returns
- `{"slate_id", "amount", "fee", "content", "sender", "recipient",
- "is_encrypted", "slate_json"}`.
- */
-struct EpicFfiResult epic_slatepack_decode(uint64_t handle,
-                                         uint8_t network,
-                                         const char *armored_slatepack);
-
 #if defined(EPIC_FFI_TEST_UTILS)
 /*
  Creates (or opens, if `wallet.seed` exists) a wallet in
  `<wallet_dir>/wallet_data` connected to the in-process chain in
- `chain_dir` as `client_id`. Returns `{"handle": u64}`.
+ `chain_dir` as `client_id`. `network` must be 3 (automated testing), the
+ network of the chain. Returns `{"handle": u64}`.
  */
 struct EpicFfiResult epic_test_create_wallet(const char *chain_dir,
-                                           const char *wallet_dir,
-                                           const char *client_id,
-                                           uint8_t network,
-                                           const char *mnemonic,
-                                           const char *password);
+                                             const char *wallet_dir,
+                                             const char *client_id,
+                                             uint8_t network,
+                                             const char *mnemonic,
+                                             const char *password);
 #endif
 
 #if defined(EPIC_FFI_TEST_UTILS)
@@ -279,9 +271,9 @@ struct EpicFfiResult epic_test_panic(void);
  hold `required` and `available` in base units.
  */
 struct EpicFfiResult epic_tx_estimate_fee(uint64_t handle,
-                                        uint64_t amount,
-                                        uint64_t min_confirms,
-                                        bool selection_strategy_is_all);
+                                          uint64_t amount,
+                                          uint64_t min_confirms,
+                                          bool selection_strategy_is_all);
 
 /*
  Lists the wallet's transactions: `{"refreshed_from_node", "txs"}`.
@@ -297,12 +289,18 @@ struct EpicFfiResult epic_txs_get(uint64_t handle, bool refresh_from_node);
 struct EpicFfiResult epic_tx_init_send(uint64_t handle, const char *args_json);
 
 /*
- Sends to an Epicbox address or an http(s) URL and waits for the other
- wallet: the slate goes out, its answer is checked, finalized and posted
- in this one call. `args_json` is `epic_tx_init_send`'s plus the required
- `"address"`. A send to an Epicbox address needs the wallet's listener
- running. Returns `{"slate_id", "amount", "fee", "commit_id",
- "slate_json"}` of the finalized slate.
+ Sends to an Epicbox address or to an http(s) URL. `args_json` is
+ `epic_tx_init_send`'s plus the required `"address"` and, for an Epicbox
+ address, the server this wallet posts through: `"epicbox_domain"`,
+ `"epicbox_port"` and `"epicbox_protocol_unsecure"`, read as
+ `epic_listener_start` reads them. Returns
+ `{"slate_id", "amount", "fee", "commit_id", "slate_json"}`.
+
+ Over HTTP the call waits for the other wallet: the slate goes out, its
+ answer is checked, finalized and posted, and the slate returned is the
+ finalized one. To an Epicbox address the call posts the slate, locks its
+ inputs and returns the slate as it was posted; the other wallet's answer
+ arrives at this wallet's listener, which finalizes and posts it.
  */
 struct EpicFfiResult epic_tx_send(uint64_t handle, const char *args_json);
 

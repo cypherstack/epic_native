@@ -2,7 +2,7 @@
 //!
 //! `epic_wallet_scan` scans `block_count` heights from `start_height` and
 //! stops at the chain tip. The caller walks the chain in ranges and keeps
-//! its own position, the way flutter_libepic's scan call worked; the steps
+//! its own position, the way flutter_libepiccash's scan call worked; the steps
 //! are the same as that call's:
 //!
 //! 1. read the chain tip from the node,
@@ -76,7 +76,7 @@ pub extern "C" fn epic_wallet_scan(
         let _guard = ScanGuard(&session.scan_state);
         let mask = session.mask();
 
-        let (tip, _, _) = session.node_client()?.get_chain_tip()?;
+        let (tip, _) = session.node_client()?.get_chain_tip()?;
         if tip == 0 {
             return Err(EpicError::new(
                 EpicErrorCode::Node,
@@ -84,26 +84,27 @@ pub extern "C" fn epic_wallet_scan(
             ));
         }
         let end = start_height.saturating_add(block_count).min(tip);
-        scan(
+        // The height the scan reached is what flutter_libepiccash stored
+        // and returned.
+        let scanned = scan(
             session.wallet.clone(),
             mask.as_ref(),
             false,
             start_height,
             end,
             &None,
-            false,
-            true,
-        )?;
+        )?
+        .height;
         {
             let mut w = session.wallet.lock();
             let backend = w.lc_provider()?.wallet_inst()?;
             let parent_key_id = backend.parent_key_id();
             let mut batch = backend.batch(mask.as_ref())?;
-            batch.save_last_confirmed_height(&parent_key_id, end)?;
+            batch.save_last_confirmed_height(&parent_key_id, scanned)?;
             batch.commit()?;
         }
         to_json(&ScanOut {
-            scanned_height: json_u64(end),
+            scanned_height: json_u64(scanned),
             tip_height: json_u64(tip),
         })
     }

@@ -2,20 +2,18 @@
 //! built with the `test-utils` feature; release artifacts must not export
 //! any `epic_test_*` symbol.
 //!
-//! Each `chain_dir` gets one `WalletProxy` over a real `epic_chain::Chain`
-//! at `ChainTypes::AutomatedTesting` (coinbase maturity 3), running on its
-//! own thread. Test wallets use `LocalWalletClient` through the same
+//! Each `chain_dir` gets one `WalletProxy` over a real
+//! `epic_wallet_util::epic_chain::Chain` at `ChainTypes::AutomatedTesting`
+//! (coinbase maturity 3, a foundation block every 5), running on its own
+//! thread. Test wallets use `LocalWalletClient` through the same
 //! `FfiNodeClient` enum, session registry and entry points as real wallets.
 //!
-//! Network choice: `epic_test_create_wallet` accepts every network so tests
-//! can check keychain derivation and address prefixes, but the chain itself
-//! is always AutomatedTesting. epic_chain validates blocks against the
-//! calling thread's chain type (proof of work size, maturity, genesis), so
-//! `epic_test_mine_blocks` builds blocks under AutomatedTesting whatever the
-//! wallet's network is, and a Mainnet or Floonet wallet applies its own
-//! coinbase maturity when computing balances. Funded flows therefore use
-//! AutomatedTesting wallets, and the Mainnet + Floonet concurrency test
-//! uses `epic_wallet_create` against an unreachable node.
+//! Network: epic_core keeps one chain type per process and the chain
+//! validates blocks under it, so a test wallet is always an
+//! AutomatedTesting wallet and, like any wallet, holds the process on its
+//! network while it is open. The foundation blocks come from the tables
+//! epic_core carries with its `embedded-foundation` feature, which the
+//! `test-utils` feature of this crate turns on.
 //!
 //! Harness limits: `LocalWalletClient` matches replies to requests only by
 //! order, so do not run two node-touching calls on the same test wallet at
@@ -30,7 +28,6 @@
 //! bounded by `PROXY_WAIT` and ends in an Internal error that names these
 //! rules.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -41,22 +38,20 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use epic_chain::Chain;
-use epic_core::core::{Transaction, TxKernel};
-use epic_core::global::{self, ChainTypes};
-use epic_keychain::ExtKeychain;
-use epic_util::secp::key::SecretKey;
-use epic_util::secp::pedersen;
 use epic_wallet_api::{Foreign, ForeignRpc};
 use epic_wallet_impls::test_framework::{self, LocalWalletClient, WalletProxy};
 use epic_wallet_libwallet::{
-    Error as LibwalletError, HeaderInfo, NodeClient, NodeVersionInfo, VersionedSlate,
+    Error as LibwalletError, NodeClient, NodeStatus, NodeVersionInfo, PoolEntry, VersionedSlate,
 };
-use epic_wallet_util::epic_api::{BlockPrintable, Libp2pMessages, Libp2pPeers};
-use epic_wallet_util::epic_p2p::types::PeerInfoDisplayLegacy;
+use epic_wallet_util::epic_chain::Chain;
+use epic_wallet_util::epic_core::core::{Transaction, TxKernel};
+use epic_wallet_util::epic_core::global::{self, ChainTypes};
+use epic_wallet_util::epic_keychain::ExtKeychain;
+use epic_wallet_util::epic_util::secp::key::SecretKey;
+use epic_wallet_util::epic_util::secp::pedersen;
 use serde::Serialize;
 
-use crate::config::{chain_type_from_u8, FfiNodeClient, NodeSettings};
+use crate::config::{chain_type_from_u8, FfiNodeClient, NetworkLease, NodeSettings};
 use crate::error::{
     panic_message, read_opt_secret, read_secret, read_str, to_json, EpicError, EpicFfiResult,
 };
@@ -105,6 +100,10 @@ const PENDING: u8 = 0;
 const REGISTERED: u8 = 1;
 const ABANDONED: u8 = 2;
 
+/// Client id of the wake-up requests that make `WalletProxy::run` look at
+/// its stop flag. Not a wallet.
+const WAKE_ID: &str = "\u{1}wake";
+
 enum ProxyCommand {
     AddWallet {
         client: LocalWalletClient,
@@ -136,15 +135,10 @@ impl TestNodeClient {
         F: FnOnce(LocalWalletClient) -> Result<T, LibwalletError> + Send + 'static,
     {
         let inner = self.inner.clone();
-        // The helper works under the caller's chain type.
-        let chain_type = global::CHAIN_TYPE.with(Cell::get);
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("epic-test-request".to_owned())
             .spawn(move || {
-                if let Some(c) = chain_type {
-                    global::set_local_chain_type(c);
-                }
                 let _ = tx.send(catch_unwind(AssertUnwindSafe(|| f(inner))));
             })
             .map_err(|e| LibwalletError::GenericError(format!("test client thread: {e}")))?;
@@ -163,27 +157,15 @@ impl TestNodeClient {
 }
 
 impl NodeClient for TestNodeClient {
-    fn increase_index(&self) {
-        self.inner.increase_index()
-    }
-
-    fn node_url(&self) -> Result<String, LibwalletError> {
+    fn node_url(&self) -> &str {
         self.inner.node_url()
     }
 
-    fn set_node_url(&mut self, node_url: Vec<String>) {
+    fn set_node_url(&mut self, node_url: &str) {
         self.inner.set_node_url(node_url)
     }
 
-    fn set_node_index(&mut self, index: u8) {
-        self.inner.set_node_index(index)
-    }
-
-    fn get_node_index(&self) -> u8 {
-        self.inner.get_node_index()
-    }
-
-    fn node_api_secret(&self) -> &Option<String> {
+    fn node_api_secret(&self) -> Option<String> {
         self.inner.node_api_secret()
     }
 
@@ -191,12 +173,17 @@ impl NodeClient for TestNodeClient {
         self.inner.set_node_api_secret(node_api_secret)
     }
 
-    fn reset_cache(&self) {
-        self.inner.reset_cache()
-    }
-
     fn get_version_info(&mut self) -> Option<NodeVersionInfo> {
         self.inner.get_version_info()
+    }
+
+    // Answered by the client itself, without the proxy.
+    fn get_onion_addresses(&self) -> Result<Vec<String>, LibwalletError> {
+        self.inner.get_onion_addresses()
+    }
+
+    fn get_node_status(&self) -> Result<NodeStatus, LibwalletError> {
+        self.bounded("get_node_status", |c| c.get_node_status())
     }
 
     fn post_tx(&self, tx: &Transaction, fluff: bool) -> Result<(), LibwalletError> {
@@ -209,38 +196,38 @@ impl NodeClient for TestNodeClient {
         self.bounded("post_tx", move |c| c.post_tx(&tx, fluff))
     }
 
-    fn get_chain_tip(&self) -> Result<(u64, String, u64), LibwalletError> {
+    fn post_tx_tor(&self, _tx: &Transaction, _tor_url: &str) -> Result<(), LibwalletError> {
+        Err(LibwalletError::ClientCallback(
+            "the test node is not reached over Tor".to_owned(),
+        ))
+    }
+
+    fn get_mempool(&self) -> Result<Vec<PoolEntry>, LibwalletError> {
+        self.bounded("get_mempool", |c| c.get_mempool())
+    }
+
+    fn get_chain_tip(&self) -> Result<(u64, String), LibwalletError> {
         self.bounded("get_chain_tip", |c| c.get_chain_tip())
     }
 
-    fn get_header_info(&self, height: u64) -> Result<HeaderInfo, LibwalletError> {
-        self.bounded("get_header_info", move |c| c.get_header_info(height))
-    }
-
-    // Answered by the client itself, without the proxy.
-    fn get_connected_peer_info(&self) -> Result<Vec<PeerInfoDisplayLegacy>, LibwalletError> {
-        self.inner.get_connected_peer_info()
-    }
-
     fn get_kernel(
-        &self,
+        &mut self,
         excess: &pedersen::Commitment,
         min_height: Option<u64>,
         max_height: Option<u64>,
     ) -> Result<Option<(TxKernel, u64, u64)>, LibwalletError> {
         let excess = *excess;
-        self.bounded("get_kernel", move |c| {
+        self.bounded("get_kernel", move |mut c| {
             c.get_kernel(&excess, min_height, max_height)
         })
     }
 
     fn get_outputs_from_node(
         &self,
-        wallet_outputs: &Vec<pedersen::Commitment>,
+        wallet_outputs: Vec<pedersen::Commitment>,
     ) -> Result<HashMap<pedersen::Commitment, (String, u64, u64)>, LibwalletError> {
-        let wallet_outputs = wallet_outputs.clone();
         self.bounded("get_outputs_from_node", move |c| {
-            c.get_outputs_from_node(&wallet_outputs)
+            c.get_outputs_from_node(wallet_outputs)
         })
     }
 
@@ -277,45 +264,6 @@ impl NodeClient for TestNodeClient {
             c.height_range_to_pmmr_indices(start_height, end_height)
         })
     }
-
-    fn get_blocks_by_height(
-        &self,
-        start_height: u64,
-        end_height: u64,
-        threads_number: usize,
-    ) -> Result<Vec<BlockPrintable>, LibwalletError> {
-        self.bounded("get_blocks_by_height", move |c| {
-            c.get_blocks_by_height(start_height, end_height, threads_number)
-        })
-    }
-
-    // Answered by the client itself, without the proxy.
-    fn get_libp2p_peers(&self) -> Result<Libp2pPeers, LibwalletError> {
-        self.inner.get_libp2p_peers()
-    }
-
-    fn get_libp2p_messages(&self) -> Result<Libp2pMessages, LibwalletError> {
-        self.inner.get_libp2p_messages()
-    }
-}
-
-/// Sets the calling thread's chain type and puts the previous thread-local
-/// value back when dropped, including while unwinding from a panic.
-struct ChainTypeGuard(Option<ChainTypes>);
-
-impl ChainTypeGuard {
-    fn set(chain_type: ChainTypes) -> Self {
-        let previous = global::CHAIN_TYPE.with(Cell::get);
-        global::set_local_chain_type(chain_type);
-        ChainTypeGuard(previous)
-    }
-}
-
-impl Drop for ChainTypeGuard {
-    fn drop(&mut self) {
-        let previous = self.0;
-        global::CHAIN_TYPE.with(|c| c.set(previous));
-    }
 }
 
 /// One in-process chain and the proxy thread serving it.
@@ -325,6 +273,8 @@ pub struct TestChain {
     make_client: Box<dyn Fn(&str) -> LocalWalletClient + Send + Sync>,
     commands: mpsc::Sender<ProxyCommand>,
     running: Arc<AtomicBool>,
+    /// Sends the proxy a request of its own: see `add_wallet`.
+    waker: LocalWalletClient,
     last_failure: LastProxyFailure,
     /// Makes the next broadcast on this chain fail without reaching it.
     refuse_next_post: Arc<AtomicBool>,
@@ -346,10 +296,13 @@ impl TestChain {
 
     /// `WalletProxy::run` owns the proxy while it loops, so new wallets are
     /// handed to the proxy thread, which stops the loop, registers them and
-    /// starts it again. The stop flag is re-sent until the thread confirms,
-    /// because `run` sets it back to true on entry. After `PROXY_WAIT` the
-    /// command is abandoned, so the proxy never registers (and keeps open)
-    /// a wallet whose caller has already given up on it.
+    /// starts it again. `run` waits for a request without a time limit and
+    /// looks at its stop flag only after answering one, so the flag is
+    /// followed by a request of our own, and both are sent again until the
+    /// thread confirms, because `run` sets the flag back to true on entry.
+    /// After `PROXY_WAIT` the command is abandoned, so the proxy never
+    /// registers (and keeps open) a wallet whose caller has already given
+    /// up on it.
     fn add_wallet(
         &self,
         client: &TestNodeClient,
@@ -368,9 +321,18 @@ impl TestChain {
             })
             .map_err(|_| EpicError::internal("test proxy thread has stopped"))?;
         let deadline = Instant::now() + PROXY_WAIT;
+        let waker = TestNodeClient {
+            inner: self.waker.clone(),
+            last_failure: self.last_failure.clone(),
+            refuse_next_post: Arc::new(AtomicBool::new(false)),
+            refuse_next_range: Arc::new(AtomicBool::new(false)),
+        };
         let stopped = loop {
             self.running.store(false, Ordering::SeqCst);
-            match ack_rx.recv_timeout(Duration::from_millis(20)) {
+            // Unanswered when the proxy is broken; the wait below then
+            // ends the registration.
+            let _ = waker.get_chain_tip();
+            match ack_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(()) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                 Err(RecvTimeoutError::Timeout) => break false,
@@ -412,32 +374,46 @@ static TEST_CHAINS: LazyLock<Mutex<HashMap<PathBuf, Arc<TestChain>>>> =
 fn proxy_thread(
     mut proxy: Proxy,
     commands: mpsc::Receiver<ProxyCommand>,
+    waker: LocalWalletClient,
     last_failure: LastProxyFailure,
 ) {
-    global::set_local_chain_type(ChainTypes::AutomatedTesting);
+    // `run` answers a request through the entry of the wallet that sent
+    // it, and an entry needs a wallet. So the waker is entered with the
+    // first wallet, and `run` is not started before there is one.
+    let mut waker = Some(waker);
     loop {
         loop {
-            match commands.try_recv() {
-                Ok(ProxyCommand::AddWallet {
-                    client,
-                    wallet,
-                    mask,
-                    state,
-                    ack,
-                }) => {
-                    let claimed = state
-                        .compare_exchange(PENDING, REGISTERED, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok();
-                    // An abandoned command is dropped here with its clone of
-                    // the wallet; the caller has closed the backend.
-                    if claimed {
-                        let id = client.id.clone();
-                        proxy.add_wallet(&id, client.get_send_instance(), wallet, mask);
-                        let _ = ack.send(());
-                    }
+            let command = if waker.is_some() {
+                match commands.recv() {
+                    Ok(c) => c,
+                    Err(_) => return,
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+            } else {
+                match commands.try_recv() {
+                    Ok(c) => c,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            };
+            let ProxyCommand::AddWallet {
+                client,
+                wallet,
+                mask,
+                state,
+                ack,
+            } = command;
+            let claimed = state
+                .compare_exchange(PENDING, REGISTERED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+            // An abandoned command is dropped here with its clone of the
+            // wallet; the caller has closed the backend.
+            if claimed {
+                if let Some(waker) = waker.take() {
+                    proxy.add_wallet(WAKE_ID, waker.get_send_instance(), wallet.clone(), None);
+                }
+                let id = client.id.clone();
+                proxy.add_wallet(&id, client.get_send_instance(), wallet, mask);
+                let _ = ack.send(());
             }
         }
         // A failed or panicked `run` leaves its current request unanswered;
@@ -461,7 +437,7 @@ fn proxy_thread(
 }
 
 /// Returns the chain for `chain_dir`, creating it and its proxy thread on
-/// first use. Leaves this thread's chain type at AutomatedTesting.
+/// first use. The caller holds the network lease for AutomatedTesting.
 fn chain_for(chain_dir: &str) -> Result<Arc<TestChain>, EpicError> {
     std::fs::create_dir_all(chain_dir)?;
     let key = crate::handle::plain_path(std::fs::canonicalize(chain_dir)?);
@@ -472,7 +448,10 @@ fn chain_for(chain_dir: &str) -> Result<Arc<TestChain>, EpicError> {
     let dir = key
         .to_str()
         .ok_or_else(|| EpicError::invalid_argument("chain_dir is not a valid UTF-8 path"))?;
-    // Sets this thread's chain type to AutomatedTesting and mines genesis.
+    // No file is kept there: epic_core then mines foundation blocks from
+    // the tables it embeds.
+    global::set_foundation_path(format!("{dir}/foundation_floonet.json"));
+    // Mines genesis.
     let proxy: Proxy = WalletProxy::new(dir);
     let chain = proxy.chain.clone();
     let proxy_tx = proxy.tx.clone();
@@ -480,15 +459,18 @@ fn chain_for(chain_dir: &str) -> Result<Arc<TestChain>, EpicError> {
     let last_failure = LastProxyFailure::default();
     let thread_failure = last_failure.clone();
     let (commands, commands_rx) = mpsc::channel();
+    let waker = LocalWalletClient::new(WAKE_ID, proxy_tx.clone());
+    let thread_waker = waker.clone();
     thread::Builder::new()
         .name("epic-test-proxy".to_owned())
-        .spawn(move || proxy_thread(proxy, commands_rx, thread_failure))?;
+        .spawn(move || proxy_thread(proxy, commands_rx, thread_waker, thread_failure))?;
     let test_chain = Arc::new(TestChain {
         chain_dir: key.clone(),
         chain,
         make_client: Box::new(move |id| LocalWalletClient::new(id, proxy_tx.clone())),
         commands,
         running,
+        waker,
         last_failure,
         refuse_next_post: Arc::new(AtomicBool::new(false)),
         refuse_next_range: Arc::new(AtomicBool::new(false)),
@@ -510,7 +492,8 @@ struct HeightOut {
 
 /// Creates (or opens, if `wallet.seed` exists) a wallet in
 /// `<wallet_dir>/wallet_data` connected to the in-process chain in
-/// `chain_dir` as `client_id`. Returns `{"handle": u64}`.
+/// `chain_dir` as `client_id`. `network` must be 3 (automated testing), the
+/// network of the chain. Returns `{"handle": u64}`.
 // # Safety
 // Every pointer argument must be NULL or point to a NUL-terminated string
 // that stays valid and unchanged until the call returns.
@@ -525,10 +508,15 @@ pub unsafe extern "C" fn epic_test_create_wallet(
 ) -> EpicFfiResult {
     ffi_guard! {
         let chain_type = chain_type_from_u8(network)?;
+        if chain_type != ChainTypes::AutomatedTesting {
+            return Err(EpicError::invalid_argument(
+                "a test wallet is on the automated testing network (3)",
+            ));
+        }
         let chain_dir = read_str(&chain_dir, "chain_dir")?;
         let wallet_dir = read_str(&wallet_dir, "wallet_dir")?;
         let client_id = read_str(&client_id, "client_id")?;
-        if client_id.is_empty() || client_id == "node" {
+        if client_id.is_empty() || client_id == "node" || client_id == WAKE_ID {
             return Err(EpicError::invalid_argument(
                 "client_id must be non-empty and not \"node\"",
             ));
@@ -539,9 +527,8 @@ pub unsafe extern "C" fn epic_test_create_wallet(
             validate_mnemonic_words(m)?;
         }
 
+        let network = NetworkLease::claim(chain_type.clone())?;
         let test_chain = chain_for(chain_dir)?;
-        // chain_for may have switched this thread to AutomatedTesting.
-        global::set_local_chain_type(chain_type);
 
         let (data_dir, existed) = canonical_data_dir_create(wallet_dir)?;
         check_data_dir_name(&data_dir)?;
@@ -577,7 +564,7 @@ pub unsafe extern "C" fn epic_test_create_wallet(
             enabled: true,
         };
         let handle = register_session(|h| {
-            let mut s = WalletSession::new(h, chain_type, wallet, mask, node, lease);
+            let mut s = WalletSession::new(h, chain_type, wallet, mask, node, lease, network);
             s.test_chain = Some(test_chain);
             s
         });
@@ -603,19 +590,13 @@ pub extern "C" fn epic_test_mine_blocks(handle: u64, count: u64) -> EpicFfiResul
                 .mine_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            {
-                // Blocks are built and validated with the chain's own
-                // parameters. The guard puts this thread's chain type back
-                // (the session's, set by get_session) even if mining panics.
-                let _chain_type = ChainTypeGuard::set(ChainTypes::AutomatedTesting);
-                test_framework::award_blocks_to_wallet(
-                    &test_chain.chain,
-                    session.wallet.clone(),
-                    mask.as_ref(),
-                    count,
-                    false,
-                )?;
-            }
+            test_framework::award_blocks_to_wallet(
+                &test_chain.chain,
+                session.wallet.clone(),
+                mask.as_ref(),
+                count,
+                false,
+            )?;
             test_chain
                 .chain
                 .head()
@@ -659,16 +640,15 @@ pub fn refuse_next_range(handle: u64) -> bool {
 
 /// Answers one call of the foreign API as a listening epic-wallet would
 /// for `handle`'s wallet, through epic-wallet's own foreign API. `method` is
-/// `check_version`, `get_proof_address` or `receive_tx`, and `params` the
-/// JSON-RPC parameters. For a test peer that stands in for the wallet at
-/// the other end of `epic_tx_send`. Plain Rust, not exported.
+/// `check_version` or `receive_tx`, and `params` the JSON-RPC parameters.
+/// For a test peer that stands in for the wallet at the other end of
+/// `epic_tx_send`. Plain Rust, not exported.
 pub fn foreign_api_call(
     handle: u64,
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let session = lookup_session(handle).ok_or("no such wallet")?;
-    let _chain_type = ChainTypeGuard::set(session.chain_type);
     let api = Foreign::new(session.wallet.clone(), session.mask(), None);
     let json = |v: Result<serde_json::Value, serde_json::Error>| v.map_err(|e| e.to_string());
     match method {
@@ -676,14 +656,11 @@ pub fn foreign_api_call(
             let v = ForeignRpc::check_version(&api).map_err(|e| e.to_string())?;
             json(serde_json::to_value(v))
         }
-        "get_proof_address" => {
-            let v = ForeignRpc::get_proof_address(&api).map_err(|e| e.to_string())?;
-            json(serde_json::to_value(v))
-        }
         "receive_tx" => {
             let slate: VersionedSlate = json(Ok(params[0].clone()))
                 .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))?;
-            let v = ForeignRpc::receive_tx(&api, slate, None, None).map_err(|e| e.to_string())?;
+            let v =
+                ForeignRpc::receive_tx(&api, slate, None, None, None).map_err(|e| e.to_string())?;
             json(serde_json::to_value(v))
         }
         other => Err(format!("unexpected foreign API method {other}")),
@@ -694,21 +671,4 @@ pub fn foreign_api_call(
 /// that outlives `epic_wallet_close`. Plain Rust, not exported.
 pub fn retain_session(handle: u64) -> Option<Arc<WalletSession>> {
     lookup_session(handle)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chain_type_guard_restores_after_a_panic() {
-        global::set_local_chain_type(ChainTypes::Mainnet);
-        let res = catch_unwind(|| {
-            let _guard = ChainTypeGuard::set(ChainTypes::AutomatedTesting);
-            assert_eq!(global::get_chain_type(), ChainTypes::AutomatedTesting);
-            panic!("mining failed");
-        });
-        assert!(res.is_err());
-        assert_eq!(global::get_chain_type(), ChainTypes::Mainnet);
-    }
 }

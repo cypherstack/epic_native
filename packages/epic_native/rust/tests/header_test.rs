@@ -96,10 +96,13 @@ fn header_exports_expected_functions() {
         })
         .count();
     assert_eq!(
-        count, 35,
-        "32 standard functions plus 3 test-utils functions"
+        count, 33,
+        "30 standard functions plus 3 test-utils functions"
     );
-    assert_eq!(header.matches("#if defined(EPIC_FFI_TEST_UTILS)").count(), 3);
+    assert_eq!(
+        header.matches("#if defined(EPIC_FFI_TEST_UTILS)").count(),
+        3
+    );
 }
 
 #[test]

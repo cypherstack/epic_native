@@ -1,7 +1,8 @@
 //! Funded transaction flows through the C ABI on the in-process test chain:
-//! a send as slates and as slatepacks, cancel, a refused broadcast, the
-//! synchronous HTTP send, the Epicbox listener and argument errors. Every
-//! test has its own chain and wallets in a fresh tempdir.
+//! a send as slates, cancel, a refused broadcast, the synchronous HTTP
+//! send, the send over Epicbox with both wallets' listeners, the listener's
+//! life and argument errors. Every test has its own chain and wallets in a
+//! fresh tempdir.
 //!
 //! Harness rules (src/test_support.rs): one node call at a time per test
 //! wallet, and no mining while a broadcast is in flight on the same chain.
@@ -10,7 +11,7 @@
 #![cfg(feature = "test-utils")]
 
 use std::ffi::{CStr, CString};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::raw::c_char;
 use std::path::Path;
@@ -19,13 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ed25519_dalek::{PublicKey as DalekPublicKey, SecretKey as DalekSecretKey};
-use epic_core::global::{self, ChainTypes};
 use epic_ffi::test_support::refuse_next_post;
 use epic_ffi::*;
-use epic_util::secp::{ContextFlag, Secp256k1};
-use epic_wallet_libwallet::Slatepacker;
 use serde_json::{json, Value};
+use tungstenite::Message;
 
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = EpicErrorCode::InvalidArgument as i32;
@@ -41,9 +39,13 @@ const WALLET_BUSY: i32 = EpicErrorCode::WalletBusy as i32;
 
 const AUTOMATED: u8 = 3;
 const PASSWORD: &str = "pw";
-/// Block reward in base units (about 2.38 EPIC).
-const REWARD: u64 = 2_380_952_380;
-const EPIC: u64 = 1_000_000_000;
+/// What a block pays its miner on the test chain, in base units (14.5792
+/// EPIC; the rest of the 16 goes to the foundation).
+const REWARD: u64 = 1_457_920_000;
+const EPIC: u64 = 100_000_000;
+/// Fee of a transaction with one input and two outputs, and with two inputs.
+const FEE: u64 = 800_000;
+const FEE_TWO_INPUTS: u64 = 700_000;
 
 fn read_result(res: EpicFfiResult) -> Result<Value, (i32, Value)> {
     let read = |p: *mut c_char| -> Option<String> {
@@ -168,24 +170,6 @@ fn cancel(handle: u64, tx_id: i64, slate_id: Option<&str>) -> Result<Value, (i32
     ))
 }
 
-fn encode(handle: u64, slate_json: &str, recipient: Option<&str>) -> Result<Value, (i32, Value)> {
-    let r = recipient.map(cs);
-    call!(epic_slatepack_encode(
-        handle,
-        AUTOMATED,
-        cs(slate_json).as_ptr(),
-        r.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
-    ))
-}
-
-fn decode(handle: u64, armored: &str) -> Result<Value, (i32, Value)> {
-    call!(epic_slatepack_decode(
-        handle,
-        AUTOMATED,
-        cs(armored).as_ptr()
-    ))
-}
-
 fn txs(handle: u64, refresh: bool) -> Value {
     call!(epic_txs_get(handle, refresh)).unwrap()
 }
@@ -206,32 +190,15 @@ fn slate_json(v: &Value) -> String {
     s(&v["slate_json"]).to_owned()
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// The public key of the wallet's Epicbox address.
+fn key(handle: u64) -> String {
+    s(&call!(epic_wallet_get_address(handle, 0)).unwrap()["public_key"]).to_owned()
 }
 
-/// The key `handle`'s wallet signs its slatepacks with, as the 64 hex
-/// characters `epic_slatepack_encode` takes as a recipient. The wallet
-/// encrypts a slatepack to a key the test holds, and the test reads the
-/// sender from it.
-fn slatepack_key(handle: u64, slate_json: &str) -> String {
-    let secret = DalekSecretKey::from_bytes(&[7u8; 32]).unwrap();
-    let public = DalekPublicKey::from(&secret);
-    let packed = encode(handle, slate_json, Some(&hex(public.as_bytes()))).unwrap();
-    assert_eq!(packed["is_encrypted"], true);
-    global::set_local_chain_type(ChainTypes::AutomatedTesting);
-    let secp = Secp256k1::with_caps(ContextFlag::Commit);
-    let opened =
-        Slatepacker::decrypt_slatepack(s(&packed["slatepack"]).as_bytes(), &secret, 5, &secp)
-            .unwrap();
-    assert_eq!(opened.get_recipient().unwrap(), public);
-    hex(opened.get_sender().unwrap().as_bytes())
-}
-
-/// A send whose slates travel as plain slatepacks, the way a wallet hands
-/// them to a person: init on Alice, receive on Bob, finalize on Alice.
+/// A send as slates the wallets hand over themselves: init on Alice,
+/// receive on Bob, finalize on Alice.
 #[test]
-fn send_as_slatepacks() {
+fn send_as_slates() {
     let tmp = tempfile::tempdir().unwrap();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     let amount = EPIC;
@@ -240,20 +207,18 @@ fn send_as_slatepacks() {
     // are spendable.
     let b = balance(alice, true);
     assert_eq!(u(&b["amount_currently_spendable"]), 2 * REWARD, "{b}");
+    assert_eq!(u(&b["total"]), 5 * REWARD, "{b}");
 
     // The estimate spends one output. Its total is the value of the
     // outputs it would spend, which is what libwallet reports.
-    let est = estimate(alice, amount).unwrap();
     assert_eq!(
-        est,
-        json!({"fee": 8_000_000, "amount": amount, "total": REWARD})
+        estimate(alice, amount).unwrap(),
+        json!({"fee": FEE, "amount": amount, "total": REWARD})
     );
-    let fee = u(&est["fee"]);
     // Spending every output costs less: an input lowers the fee.
-    let all = call!(epic_tx_estimate_fee(alice, amount, 1, true)).unwrap();
     assert_eq!(
-        all,
-        json!({"fee": 7_000_000, "amount": amount, "total": 2 * REWARD})
+        call!(epic_tx_estimate_fee(alice, amount, 1, true)).unwrap(),
+        json!({"fee": FEE_TWO_INPUTS, "amount": amount, "total": 2 * REWARD})
     );
 
     let s1 = init_send(
@@ -268,73 +233,71 @@ fn send_as_slatepacks() {
     .unwrap();
     let id = s(&s1["slate_id"]).to_owned();
     assert_eq!(u(&s1["amount"]), amount);
-    assert_eq!(u(&s1["fee"]), fee);
+    assert_eq!(u(&s1["fee"]), FEE);
     let change = s(&s1["commit_id"]).to_owned();
     assert_eq!(change.len(), 66);
     assert!(s1.get("posted").is_none(), "{s1}");
 
-    // The slate JSON has the three values flutter_libepic set for the other
-    // EPIC wallets: a compact flag, block header version 1 and a cutoff
-    // height a day past the tip when libwallet gave none.
+    // The slate JSON is libwallet's own, as flutter_libepiccash handed it
+    // out.
     let j: Value = serde_json::from_str(s(&s1["slate_json"])).unwrap();
     assert_eq!(j["id"], id.as_str());
-    assert_eq!(j["compact_slate"], true);
-    assert_eq!(j["version_info"]["block_header_version"], 1);
-    assert_eq!(j["ttl_cutoff_height"], 5 + 1440);
+    assert_eq!(j["version_info"]["version"], 3);
+    assert_eq!(j["num_participants"], 2);
     assert_eq!(j["amount"], amount.to_string());
+    assert_eq!(j["fee"], FEE.to_string());
+    assert_eq!(j["height"], "5");
+    assert_eq!(j["tx"]["body"]["inputs"].as_array().unwrap().len(), 1);
     assert_eq!(j["tx"]["body"]["outputs"][0]["commit"], change.as_str());
     assert_eq!(j["participant_data"][0]["message"], "for bob");
 
     // The send is logged and its input locked on Alice's side.
     let a = entry(&txs(alice, false), &id);
-    assert_eq!(a["type"], "TxSent");
-    assert_eq!(a["address"], "offline");
+    assert_eq!(a["type"], "TxSentCreated");
+    assert!(a["address"].is_null(), "{a}");
     assert_eq!(a["confirmed"], false);
     assert_eq!(u(&a["amount_debited"]), REWARD);
-    assert_eq!(u(&a["amount_credited"]), REWARD - amount - fee);
-    assert_eq!(u(&a["fee"]), fee);
+    assert_eq!(u(&a["amount_credited"]), REWARD - amount - FEE);
+    assert_eq!(u(&a["fee"]), FEE);
     assert_eq!(a["num_inputs"], 1);
     assert_eq!(a["num_outputs"], 1);
     assert_eq!(a["messages"][0]["message"], "for bob");
     assert_eq!(a["stored_tx"], format!("{id}.epictx"));
     assert_eq!(s(&a["kernel_excess"]).len(), 66);
     assert!(a["confirmation_ts"].is_null());
+    assert!(a["confirmation_height"].is_null());
     assert!(s(&a["creation_ts"]).contains('T'));
     let b = balance(alice, false);
     assert_eq!(u(&b["amount_locked"]), REWARD, "{b}");
     assert_eq!(u(&b["amount_currently_spendable"]), REWARD, "{b}");
     assert_eq!(
         u(&b["amount_awaiting_finalization"]),
-        REWARD - amount - fee,
+        REWARD - amount - FEE,
         "{b}"
     );
 
-    // Anyone can read a plain slatepack, with or without a wallet.
-    let p1 = encode(alice, &slate_json(&s1), None).unwrap();
-    assert_eq!(p1["is_encrypted"], false);
-    let armored = s(&p1["slatepack"]);
-    assert!(armored.starts_with("BEGINSLATE_BIN. "), "{armored}");
-    assert!(armored.ends_with(". ENDSLATE_BIN."), "{armored}");
-    let d1 = decode(0, armored).unwrap();
-    assert_eq!(d1, decode(bob, armored).unwrap());
-    assert_eq!(d1["slate_id"], id.as_str());
-    assert_eq!(d1["content"], "SendInitial");
-    assert_eq!(u(&d1["amount"]), amount);
-    assert_eq!(u(&d1["fee"]), fee);
-    assert_eq!(d1["is_encrypted"], false);
-    assert!(d1["sender"].is_null() && d1["recipient"].is_null(), "{d1}");
-    // A slatepack carries no inputs or outputs: each side adds its own.
-    let j: Value = serde_json::from_str(s(&d1["slate_json"])).unwrap();
-    assert_eq!(j["tx"]["body"]["inputs"], json!([]));
-    assert_eq!(j["tx"]["body"]["outputs"], json!([]));
-
-    let s2 = receive(bob, &slate_json(&d1)).unwrap();
+    let s2 = receive(bob, &slate_json(&s1)).unwrap();
     assert_eq!(s2["slate_id"], id.as_str());
     assert_eq!(u(&s2["amount"]), amount);
-    assert_eq!(u(&s2["fee"]), fee);
-    let received = s(&s2["commit_id"]).to_owned();
-    assert_eq!(received.len(), 66);
-    assert_ne!(received, change);
+    assert_eq!(u(&s2["fee"]), FEE);
+    // The slate now has the recipient's output too. Outputs are kept in
+    // order of their commitments, and `commit_id` is the first of them,
+    // which is what flutter_libepiccash reported: either side's.
+    let j: Value = serde_json::from_str(s(&s2["slate_json"])).unwrap();
+    let outputs: Vec<&str> = j["tx"]["body"]["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| s(&o["commit"]))
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(s2["commit_id"], outputs[0]);
+    assert!(outputs.contains(&change.as_str()));
+    let received = outputs
+        .into_iter()
+        .find(|o| *o != change)
+        .unwrap()
+        .to_owned();
     let r = entry(&txs(bob, false), &id);
     assert_eq!(r["type"], "TxReceived");
     assert_eq!(r["confirmed"], false);
@@ -342,29 +305,21 @@ fn send_as_slatepacks() {
     assert_eq!(u(&r["amount_debited"]), 0);
     assert!(r["fee"].is_null(), "{r}");
     assert_eq!(r["num_outputs"], 1);
+    assert_eq!(r["messages"][0]["message"], "for bob");
     // libwallet counts an output of a transaction that is not on the chain
     // yet as awaiting finalization, on the recipient's side too.
     let b = balance(bob, false);
     assert_eq!(u(&b["amount_awaiting_finalization"]), amount, "{b}");
     assert_eq!(u(&b["total"]), 0, "{b}");
     // Receiving twice is refused by libwallet.
-    let e = receive(bob, &slate_json(&d1)).unwrap_err();
+    let e = receive(bob, &slate_json(&s1)).unwrap_err();
     assert_eq!(e.0, TRANSACTION, "{}", e.1);
 
-    // The answer names the slate. Its amount and fee read as 0: a response
-    // slatepack does not carry them.
-    let p2 = encode(bob, &slate_json(&s2), None).unwrap();
-    let d2 = decode(alice, s(&p2["slatepack"])).unwrap();
-    assert_eq!(d2["slate_id"], id.as_str());
-    assert_eq!(d2["content"], "SendResponse");
-    assert_eq!(u(&d2["amount"]), 0);
-    assert_eq!(u(&d2["fee"]), 0);
-
-    let s3 = finalize(alice, &slate_json(&d2)).unwrap();
+    let s3 = finalize(alice, &slate_json(&s2)).unwrap();
     assert_eq!(s3["slate_id"], id.as_str());
     assert_eq!(s3["posted"], true);
     assert_eq!(u(&s3["amount"]), amount);
-    assert_eq!(u(&s3["fee"]), fee);
+    assert_eq!(u(&s3["fee"]), FEE);
     let j: Value = serde_json::from_str(s(&s3["slate_json"])).unwrap();
     let outputs: Vec<&str> = j["tx"]["body"]["outputs"]
         .as_array()
@@ -374,16 +329,8 @@ fn send_as_slatepacks() {
         .collect();
     assert_eq!(outputs.len(), 2);
     assert!(outputs.contains(&change.as_str()) && outputs.contains(&received.as_str()));
-    assert_eq!(
-        decode(
-            0,
-            s(&encode(alice, &slate_json(&s3), None).unwrap()["slatepack"])
-        )
-        .unwrap()["content"],
-        "FullSlate"
-    );
     // The transaction context is gone once finalized.
-    let e = finalize(alice, &slate_json(&d2)).unwrap_err();
+    let e = finalize(alice, &slate_json(&s2)).unwrap_err();
     assert_eq!(e.0, NOT_FOUND, "{}", e.1);
 
     // The broadcast mined height 6; one more block and both sides see the
@@ -392,9 +339,10 @@ fn send_as_slatepacks() {
     let a = entry(&txs(alice, true), &id);
     assert_eq!(a["type"], "TxSent");
     assert_eq!(a["confirmed"], true);
-    assert_eq!(a["output_height"], 6);
+    assert!(a["confirmation_height"].is_u64(), "{a}");
     assert!(a["confirmation_ts"].is_string());
     let r = entry(&txs(bob, true), &id);
+    assert_eq!(r["type"], "TxReceived");
     assert_eq!(r["confirmed"], true);
     assert_eq!(r["kernel_excess"], a["kernel_excess"]);
     let b = balance(bob, false);
@@ -406,81 +354,26 @@ fn send_as_slatepacks() {
     close(bob);
 }
 
-/// The same send with slatepacks encrypted to the other side's key.
+/// An empty message is kept as one, as flutter_libepiccash kept the note it
+/// was given, and no message stays none.
 #[test]
-fn send_as_encrypted_slatepacks() {
+fn an_empty_message_stays_a_message() {
     let tmp = tempfile::tempdir().unwrap();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
-    let carol = test_wallet(
-        &tmp.path().join("chain"),
-        &tmp.path().join("carol"),
-        "carol",
-    );
-    let s1 = init_send(alice, json!({"amount": EPIC, "min_confirms": 1})).unwrap();
-    let id = s(&s1["slate_id"]).to_owned();
-    let alice_key = slatepack_key(alice, &slate_json(&s1));
-    let bob_key = slatepack_key(bob, &slate_json(&s1));
-    assert_ne!(alice_key, bob_key);
-    // The same key every time.
-    assert_eq!(slatepack_key(alice, &slate_json(&s1)), alice_key);
-
-    // What follows an @ in the recipient is ignored.
-    let sealed = encode(
+    balance(alice, true);
+    let with = init_send(
         alice,
-        &slate_json(&s1),
-        Some(&format!("{bob_key}@epicbox.epic.mw")),
+        json!({"amount": EPIC, "min_confirms": 1, "message": ""}),
     )
     .unwrap();
-    assert_eq!(sealed["is_encrypted"], true);
-    let armored = s(&sealed["slatepack"]);
-    assert!(armored.starts_with("BEGINSLATEPACK. "), "{armored}");
-    assert!(armored.ends_with(". ENDSLATEPACK."), "{armored}");
-
-    // Reading it takes a wallet, and one of the two it was made between.
-    let e = decode(0, armored).unwrap_err();
-    assert_eq!(e.0, SLATE);
-    assert_eq!(
-        e.1["message"],
-        "an encrypted slatepack needs an open wallet"
-    );
-    assert_eq!(code_of(decode(carol, armored)), SLATE);
-    let d1 = decode(bob, armored).unwrap();
-    assert_eq!(d1, decode(alice, armored).unwrap());
-    assert_eq!(d1["slate_id"], id.as_str());
-    assert_eq!(d1["content"], "SendInitial");
-    assert_eq!(d1["is_encrypted"], true);
-    assert_eq!(d1["sender"], alice_key.as_str());
-    assert_eq!(d1["recipient"], bob_key.as_str());
-    assert_eq!(u(&d1["amount"]), EPIC);
-
-    let s2 = receive(bob, &slate_json(&d1)).unwrap();
-    let back = encode(bob, &slate_json(&s2), Some(s(&d1["sender"]))).unwrap();
-    assert_eq!(back["is_encrypted"], true);
-    assert_eq!(code_of(decode(carol, s(&back["slatepack"]))), SLATE);
-    let d2 = decode(alice, s(&back["slatepack"])).unwrap();
-    assert_eq!(d2["content"], "SendResponse");
-    assert_eq!(d2["sender"], bob_key.as_str());
-    assert_eq!(d2["recipient"], alice_key.as_str());
-    let s3 = finalize(alice, &slate_json(&d2)).unwrap();
-    assert_eq!(s3["posted"], true);
-    mine(alice, 1);
-    assert_eq!(entry(&txs(bob, true), &id)["confirmed"], true);
-    assert_eq!(u(&balance(bob, false)["amount_currently_spendable"]), EPIC);
-
-    // Encrypting takes a wallet and a whole key.
-    let e = encode(0, &slate_json(&s1), Some(&bob_key)).unwrap_err();
-    assert_eq!(e.0, INVALID_ARGUMENT, "{}", e.1);
-    for bad in ["nope", &bob_key[2..], "@epicbox.epic.mw"] {
-        assert_eq!(
-            code_of(encode(alice, &slate_json(&s1), Some(bad))),
-            INVALID_ADDRESS,
-            "{bad}"
-        );
-    }
-
+    let j: Value = serde_json::from_str(s(&with["slate_json"])).unwrap();
+    assert_eq!(j["participant_data"][0]["message"], "");
+    assert!(j["participant_data"][0]["message_sig"].is_string());
+    let without = init_send(alice, json!({"amount": EPIC, "min_confirms": 1})).unwrap();
+    let j: Value = serde_json::from_str(s(&without["slate_json"])).unwrap();
+    assert!(j["participant_data"][0]["message"].is_null());
     close(alice);
     close(bob);
-    close(carol);
 }
 
 #[test]
@@ -510,10 +403,11 @@ fn cancel_by_slate_id_and_by_tx_id() {
     // By transaction id, and the recipient's side by slate id.
     let s1 = init_send(alice, json!({"amount": EPIC, "min_confirms": 1})).unwrap();
     let id = s(&s1["slate_id"]).to_owned();
-    let p1 = encode(alice, &slate_json(&s1), None).unwrap();
-    let d1 = decode(bob, s(&p1["slatepack"])).unwrap();
-    receive(bob, &slate_json(&d1)).unwrap();
-    assert_eq!(u(&balance(bob, false)["amount_awaiting_finalization"]), EPIC);
+    receive(bob, &slate_json(&s1)).unwrap();
+    assert_eq!(
+        u(&balance(bob, false)["amount_awaiting_finalization"]),
+        EPIC
+    );
     let tx_id = entry(&txs(alice, false), &id)["id"].as_i64().unwrap();
     cancel(alice, tx_id, None).unwrap();
     assert_eq!(entry(&txs(alice, false), &id)["type"], "TxSentCancelled");
@@ -540,14 +434,10 @@ fn a_refused_broadcast_is_reported_as_not_posted() {
     let spendable = u(&balance(alice, true)["amount_currently_spendable"]);
     let s1 = init_send(alice, json!({"amount": EPIC, "min_confirms": 1})).unwrap();
     let id = s(&s1["slate_id"]).to_owned();
-    let p1 = encode(alice, &slate_json(&s1), None).unwrap();
-    let d1 = decode(bob, s(&p1["slatepack"])).unwrap();
-    let s2 = receive(bob, &slate_json(&d1)).unwrap();
-    let p2 = encode(bob, &slate_json(&s2), None).unwrap();
-    let d2 = decode(alice, s(&p2["slatepack"])).unwrap();
+    let s2 = receive(bob, &slate_json(&s1)).unwrap();
 
     assert!(refuse_next_post(alice));
-    let s3 = finalize(alice, &slate_json(&d2)).unwrap();
+    let s3 = finalize(alice, &slate_json(&s2)).unwrap();
     assert_eq!(s3["posted"], false);
     assert_eq!(s3["slate_id"], id.as_str());
     // Nothing reached the chain.
@@ -556,11 +446,10 @@ fn a_refused_broadcast_is_reported_as_not_posted() {
         5
     );
     let a = entry(&txs(alice, true), &id);
-    assert_eq!(a["type"], "TxSent");
     assert_eq!(a["confirmed"], false);
     assert_eq!(u(&balance(alice, false)["amount_locked"]), REWARD);
     // The context is gone, so the same slate cannot be finalized again.
-    assert_eq!(code_of(finalize(alice, &slate_json(&d2))), NOT_FOUND);
+    assert_eq!(code_of(finalize(alice, &slate_json(&s2))), NOT_FOUND);
 
     // Cancelling gives the input back.
     cancel(alice, -1, Some(&id)).unwrap();
@@ -652,6 +541,8 @@ fn wallet_peer(handle: u64, peer: Peer) -> (String, Arc<Mutex<Vec<String>>>) {
 
 /// `epic_tx_send` to an http address: the slate goes to the other wallet's
 /// foreign API, comes back, and is finalized and posted in the one call.
+/// flutter_libepiccash told epic-wallet that its node was not synced, and
+/// epic-wallet's HTTP sender sends nothing then.
 #[test]
 fn send_to_an_http_address() {
     let tmp = tempfile::tempdir().unwrap();
@@ -672,11 +563,8 @@ fn send_to_an_http_address() {
     .unwrap();
     let id = s(&sent["slate_id"]).to_owned();
     assert_eq!(u(&sent["amount"]), EPIC);
-    assert_eq!(u(&sent["fee"]), 8_000_000);
-    assert_eq!(
-        *asked.lock().unwrap(),
-        ["check_version", "get_proof_address", "receive_tx"]
-    );
+    assert_eq!(u(&sent["fee"]), FEE);
+    assert_eq!(*asked.lock().unwrap(), ["check_version", "receive_tx"]);
     let j: Value = serde_json::from_str(s(&sent["slate_json"])).unwrap();
     assert_eq!(j["id"], id.as_str());
     assert_eq!(j["tx"]["body"]["outputs"].as_array().unwrap().len(), 2);
@@ -686,7 +574,7 @@ fn send_to_an_http_address() {
     let a = entry(&txs(alice, true), &id);
     assert_eq!(a["type"], "TxSent");
     assert_eq!(a["confirmed"], true);
-    assert_eq!(u(&a["fee"]), 8_000_000);
+    assert_eq!(u(&a["fee"]), FEE);
     let r = entry(&txs(bob, true), &id);
     assert_eq!(r["type"], "TxReceived");
     assert_eq!(r["confirmed"], true);
@@ -707,12 +595,14 @@ fn a_failed_http_send_locks_nothing() {
     let before = balance(alice, true);
     let logged = txs(alice, false)["txs"].as_array().unwrap().len();
 
+    // epic-wallet's HTTP sender panics on an answer that is not JSON; the
+    // panic is caught and reported as the Http error it stands for.
     for (peer, methods, text) in [
-        (Peer::Broken, vec![], "Unable to get other wallet info"),
+        (Peer::Broken, vec![], "could not be read"),
         (
             Peer::Refuses,
-            vec!["check_version", "get_proof_address", "receive_tx"],
-            "not today",
+            vec!["check_version", "receive_tx"],
+            "did not return a slate",
         ),
     ] {
         let (url, asked) = wallet_peer(bob, peer);
@@ -738,9 +628,222 @@ fn a_failed_http_send_locks_nothing() {
     close(bob);
 }
 
-/// There is one Epicbox listener per process, so the tests that start one
-/// take turns.
-static LISTENER_TESTS: Mutex<()> = Mutex::new(());
+/// What an Epicbox server knows in a test.
+#[derive(Default)]
+struct EpicboxState {
+    next_id: u64,
+    /// Posted slates that their recipient has not confirmed.
+    pending: Vec<PostedSlate>,
+    /// Every request, in the order it arrived: its type and whom it is
+    /// about.
+    requests: Vec<String>,
+    /// Answer a posted slate with an error.
+    refuse_posts: bool,
+}
+
+struct PostedSlate {
+    id: u64,
+    to_key: String,
+    from: String,
+    message: String,
+    signature: String,
+}
+
+/// An Epicbox server for one test, on `ws://127.0.0.1:<port>`. As the real
+/// one does, it opens every connection with a challenge, keeps a posted
+/// slate for the key it is addressed to, hands it to a connection that
+/// subscribed to that key, and forgets it when the wallet confirms it.
+struct Epicbox {
+    port: u16,
+    state: Arc<Mutex<EpicboxState>>,
+}
+
+const CHALLENGE: &str = "7WUDtkSaKyGRUnQ22rE3QUXChV8DmA6NnunDYP4vheTpc";
+
+impl Epicbox {
+    fn start() -> Epicbox {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(EpicboxState::default()));
+        let shared = state.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = shared.clone();
+                thread::spawn(move || Epicbox::serve(stream, state));
+            }
+        });
+        Epicbox { port, state }
+    }
+
+    fn serve(stream: TcpStream, state: Arc<Mutex<EpicboxState>>) {
+        let Ok(mut socket) = tungstenite::accept(stream) else {
+            return;
+        };
+        socket
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let say = |socket: &mut tungstenite::WebSocket<TcpStream>, v: Value| {
+            socket.send(Message::Text(v.to_string())).is_ok()
+        };
+        if !say(&mut socket, json!({"type": "Challenge", "str": CHALLENGE})) {
+            return;
+        }
+        let mut subscribed: Option<String> = None;
+        let mut handed: Vec<u64> = Vec::new();
+        loop {
+            let request = match socket.read() {
+                Ok(Message::Text(text)) => Some(serde_json::from_str::<Value>(&text).unwrap()),
+                Ok(Message::Close(_)) => return,
+                Ok(_) => None,
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    None
+                }
+                Err(_) => return,
+            };
+            if let Some(r) = request {
+                let answer = {
+                    let mut st = state.lock().unwrap();
+                    match s(&r["type"]) {
+                        "ClientDetails" => {
+                            st.requests.push(format!(
+                                "ClientDetails {} {} {}",
+                                s(&r["wallet_version"]),
+                                s(&r["wallet_mode"]),
+                                s(&r["protocol_version"])
+                            ));
+                            None
+                        }
+                        "Subscribe" => {
+                            let key = s(&r["address"]).to_owned();
+                            assert_eq!(r["ver"], "3.0.0");
+                            assert!(!s(&r["signature"]).is_empty());
+                            st.requests.push(format!("Subscribe {key}"));
+                            subscribed = Some(key);
+                            Some(json!({"type": "Ok"}))
+                        }
+                        "PostSlate" => {
+                            let (from, to) = (s(&r["from"]), s(&r["to"]));
+                            st.requests.push(format!("PostSlate {from} {to}"));
+                            if st.refuse_posts {
+                                Some(json!({
+                                    "type": "Error",
+                                    "kind": "InvalidRequest",
+                                    "description": "not today",
+                                }))
+                            } else {
+                                st.next_id += 1;
+                                let id = st.next_id;
+                                st.pending.push(PostedSlate {
+                                    id,
+                                    to_key: to.split('@').next().unwrap().to_owned(),
+                                    from: from.to_owned(),
+                                    message: s(&r["str"]).to_owned(),
+                                    signature: s(&r["signature"]).to_owned(),
+                                });
+                                Some(json!({"type": "Ok"}))
+                            }
+                        }
+                        "Made" => {
+                            let id: u64 = s(&r["epicboxmsgid"]).parse().unwrap();
+                            st.requests.push(format!("Made {} {id}", s(&r["address"])));
+                            st.pending.retain(|p| p.id != id);
+                            Some(json!({"type": "Ok"}))
+                        }
+                        other => panic!("unexpected Epicbox request {other}"),
+                    }
+                };
+                if let Some(answer) = answer {
+                    if !say(&mut socket, answer) {
+                        return;
+                    }
+                }
+            }
+            let Some(key) = &subscribed else { continue };
+            let due: Vec<(u64, Value)> = state
+                .lock()
+                .unwrap()
+                .pending
+                .iter()
+                .filter(|p| &p.to_key == key && !handed.contains(&p.id))
+                .map(|p| {
+                    let slate = json!({
+                        "type": "Slate",
+                        "from": p.from,
+                        "str": p.message,
+                        "signature": p.signature,
+                        "challenge": CHALLENGE,
+                        "ver": "3.0.0",
+                        "epicboxmsgid": p.id.to_string(),
+                    });
+                    (p.id, slate)
+                })
+                .collect();
+            for (id, slate) in due {
+                handed.push(id);
+                if !say(&mut socket, slate) {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    /// Waits up to `secs` seconds for `count` requests that start with
+    /// `prefix`.
+    fn wait_for(&self, prefix: &str, count: usize, secs: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            let seen = self
+                .requests()
+                .iter()
+                .filter(|r| r.starts_with(prefix))
+                .count();
+            if seen >= count {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Starts `handle`'s listener on this server and waits until it is
+    /// subscribed.
+    fn listen(&self, handle: u64) -> Value {
+        let started = call!(epic_listener_start(
+            handle,
+            cs("127.0.0.1").as_ptr(),
+            self.port,
+            true
+        ))
+        .unwrap();
+        assert!(wait_for_status(u(&started["listener_id"]), "running", 20));
+        started
+    }
+
+    /// `key`'s address on this server.
+    fn address(&self, key: &str) -> String {
+        format!("{key}@127.0.0.1:{}", self.port)
+    }
+
+    /// Send arguments that name this server and `to`'s address on it.
+    fn send_args(&self, to: &str, amount: u64) -> Value {
+        json!({
+            "amount": amount,
+            "min_confirms": 1,
+            "message": "over epicbox",
+            "address": self.address(to),
+            "epicbox_domain": "127.0.0.1",
+            "epicbox_port": self.port,
+            "epicbox_protocol_unsecure": true,
+        })
+    }
+}
 
 fn listener_status(id: u64) -> String {
     s(&call!(epic_listener_status(id)).unwrap()["status"]).to_owned()
@@ -758,60 +861,259 @@ fn wait_for_status(id: u64, status: &str, secs: u64) -> bool {
     false
 }
 
-const NO_LISTENER: fn() -> Value = || json!({"listener_id": null, "handle": null});
+fn stop(listener: &Value) -> Value {
+    call!(epic_listener_stop(u(&listener["listener_id"]))).unwrap()
+}
 
-/// A relay that cannot be reached: the listener ends on its own, and stop
-/// says why.
+fn no_listener() -> Value {
+    json!({"listener_id": null, "handle": null, "address": null})
+}
+
+/// A send to an Epicbox address: the slate goes to the server, the other
+/// wallet's listener receives it and posts its answer, and this wallet's
+/// listener finalizes the answer and posts the transaction.
 #[test]
-fn listener_on_an_unreachable_relay() {
-    let _turn = LISTENER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+fn send_over_epicbox() {
     let tmp = tempfile::tempdir().unwrap();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     balance(alice, true);
-    assert_eq!(call!(epic_listener_current()).unwrap(), NO_LISTENER());
+    let server = Epicbox::start();
+    let (alice_key, bob_key) = (key(alice), key(bob));
 
-    // A send to an Epicbox address goes through the listener's connection.
-    let bob_address = s(&call!(epic_wallet_get_address(bob)).unwrap()["epicbox_address"]).to_owned();
-    let e = send(
-        alice,
-        json!({"amount": EPIC, "min_confirms": 1, "address": bob_address}),
-    )
-    .unwrap_err();
+    // Each wallet has a listener of its own.
+    let alice_listener = server.listen(alice);
+    let bob_listener = server.listen(bob);
+    assert_eq!(alice_listener["handle"], alice);
+    assert_eq!(alice_listener["address"], server.address(&alice_key));
+    assert_eq!(bob_listener["address"], server.address(&bob_key));
+    assert_ne!(alice_listener["listener_id"], bob_listener["listener_id"]);
+    assert_eq!(call!(epic_listener_current(alice)).unwrap(), alice_listener);
+    assert_eq!(call!(epic_listener_current(bob)).unwrap(), bob_listener);
+    // A listener says what it is once, then subscribes.
+    assert_eq!(
+        server.requests(),
+        [
+            "ClientDetails 4.0.0 listener 3.0.0".to_owned(),
+            format!("Subscribe {alice_key}"),
+            "ClientDetails 4.0.0 listener 3.0.0".to_owned(),
+            format!("Subscribe {bob_key}"),
+        ]
+    );
+
+    let sent = send(alice, server.send_args(&bob_key, EPIC)).unwrap();
+    let id = s(&sent["slate_id"]).to_owned();
+    assert_eq!(u(&sent["amount"]), EPIC);
+    assert_eq!(u(&sent["fee"]), FEE);
+    assert_eq!(s(&sent["commit_id"]).len(), 66);
+    assert!(sent.get("posted").is_none(), "{sent}");
+    // What comes back is the slate as it was posted, with the sender's
+    // part only.
+    let j: Value = serde_json::from_str(s(&sent["slate_json"])).unwrap();
+    assert_eq!(j["id"], id.as_str());
+    assert_eq!(j["participant_data"].as_array().unwrap().len(), 1);
+
+    // Bob's listener confirms the slate, then Alice's confirms his answer,
+    // which it does after it has finalized and posted the transaction.
+    assert!(server.wait_for("Made", 2, 120), "{:?}", server.requests());
+    let requests = server.requests();
+    let posts: Vec<&String> = requests
+        .iter()
+        .filter(|r| r.starts_with("PostSlate"))
+        .collect();
+    assert_eq!(
+        posts,
+        [
+            &format!(
+                "PostSlate {} {}",
+                server.address(&alice_key),
+                server.address(&bob_key)
+            ),
+            &format!(
+                "PostSlate {} {}",
+                server.address(&bob_key),
+                server.address(&alice_key)
+            ),
+        ]
+    );
+    let made: Vec<&String> = requests.iter().filter(|r| r.starts_with("Made")).collect();
+    assert_eq!(
+        made,
+        [&format!("Made {bob_key} 1"), &format!("Made {alice_key} 2")]
+    );
+    assert!(server.state.lock().unwrap().pending.is_empty());
+
+    // The listeners are done with the node; stop them before this thread
+    // asks it anything (one node call at a time per test wallet).
+    for listener in [&alice_listener, &bob_listener] {
+        assert_eq!(stop(listener), json!({"stopped": true, "error": null}));
+    }
+    assert_eq!(call!(epic_listener_current(alice)).unwrap(), no_listener());
+
+    // Each side has the other's address, and Alice's entry says the
+    // transaction was seen in the node's pool.
+    let a = entry(&txs(alice, false), &id);
+    assert_eq!(a["type"], "TxSentMempool", "{a}");
+    assert_eq!(a["address"], server.address(&bob_key));
+    assert_eq!(a["messages"][0]["message"], "over epicbox");
+    let r = entry(&txs(bob, false), &id);
+    assert_eq!(r["type"], "TxReceived");
+    assert_eq!(r["address"], server.address(&alice_key));
+
+    // The post mined height 6.
+    assert_eq!(mine(alice, 1), 7);
+    let a = entry(&txs(alice, true), &id);
+    assert_eq!(a["type"], "TxSent");
+    assert_eq!(a["confirmed"], true);
+    let r = entry(&txs(bob, true), &id);
+    assert_eq!(r["confirmed"], true);
+    assert_eq!(r["kernel_excess"], a["kernel_excess"]);
+    assert_eq!(u(&balance(bob, false)["amount_currently_spendable"]), EPIC);
+    assert_eq!(u(&balance(alice, false)["amount_locked"]), 0);
+
+    close(alice);
+    close(bob);
+}
+
+/// A slate that waits on the server is handed over when its wallet starts
+/// listening, and a send needs no listener of its own.
+#[test]
+fn a_slate_waits_for_its_listener() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_and_bob(tmp.path(), 5);
+    balance(alice, true);
+    let server = Epicbox::start();
+    let bob_key = key(bob);
+
+    let sent = send(alice, server.send_args(&bob_key, EPIC)).unwrap();
+    let id = s(&sent["slate_id"]).to_owned();
+    assert_eq!(server.state.lock().unwrap().pending.len(), 1);
+    // The inputs are locked for the address the slate went to.
+    let a = entry(&txs(alice, false), &id);
+    assert_eq!(a["type"], "TxSentCreated");
+    assert_eq!(a["address"], server.address(&bob_key));
+    assert_eq!(u(&balance(alice, false)["amount_locked"]), REWARD);
+    assert_eq!(txs(bob, false)["txs"], json!([]));
+
+    let bob_listener = server.listen(bob);
+    assert!(server.wait_for("Made", 1, 60), "{:?}", server.requests());
+    assert_eq!(stop(&bob_listener), json!({"stopped": true, "error": null}));
+    assert_eq!(entry(&txs(bob, false), &id)["type"], "TxReceived");
+    // Bob's answer now waits for Alice.
+    let waiting = server.state.lock().unwrap().pending.len();
+    assert_eq!(waiting, 1);
+
+    // Until it is finalized the send can be cancelled.
+    cancel(alice, -1, Some(&id)).unwrap();
+    assert_eq!(u(&balance(alice, false)["amount_locked"]), 0);
+
+    close(alice);
+    close(bob);
+}
+
+/// A server that refuses the slate fails the send, and one that cannot be
+/// reached does too. Neither locks anything.
+#[test]
+fn a_failed_epicbox_send_locks_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_and_bob(tmp.path(), 5);
+    let before = balance(alice, true);
+    let logged = txs(alice, false)["txs"].as_array().unwrap().len();
+    let bob_key = key(bob);
+    let unchanged = |what: &str| {
+        assert_eq!(
+            txs(alice, false)["txs"].as_array().unwrap().len(),
+            logged,
+            "{what}"
+        );
+        let b = balance(alice, false);
+        assert_eq!(b["amount_locked"], 0, "{what}: {b}");
+        assert_eq!(
+            b["amount_currently_spendable"], before["amount_currently_spendable"],
+            "{what}"
+        );
+    };
+
+    let server = Epicbox::start();
+    server.state.lock().unwrap().refuse_posts = true;
+    let e = send(alice, server.send_args(&bob_key, EPIC)).unwrap_err();
     assert_eq!(e.0, HTTP, "{}", e.1);
-    assert!(s(&e.1["message"]).contains("EPICBOX is not started"), "{}", e.1);
-    assert_eq!(balance(alice, false)["amount_locked"], 0);
+    let message = s(&e.1["message"]);
+    assert!(message.contains("refused the slate"), "{message}");
+    assert!(message.contains("not today"), "{message}");
+    unchanged("refused");
 
     // A port that takes connections and closes them at once.
-    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = relay.local_addr().unwrap().port();
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
     thread::spawn(move || {
-        for stream in relay.incoming() {
+        for stream in closed.incoming() {
+            drop(stream);
+        }
+    });
+    let mut args = server.send_args(&bob_key, EPIC);
+    args["epicbox_port"] = json!(port);
+    let e = send(alice, args).unwrap_err();
+    assert_eq!(e.0, HTTP, "{}", e.1);
+    let message = s(&e.1["message"]);
+    assert!(
+        message.contains(&format!("ws://127.0.0.1:{port}")),
+        "{message}"
+    );
+    unchanged("unreachable");
+
+    // The address has to be one, and the server a host name.
+    let mut args = server.send_args(&bob_key, EPIC);
+    args["address"] = json!(format!("{bob_key}@127.0.0.1:"));
+    assert_eq!(code_of(send(alice, args)), INVALID_ADDRESS);
+    let mut args = server.send_args(&bob_key, EPIC);
+    args["epicbox_domain"] = json!("ws://127.0.0.1");
+    assert_eq!(code_of(send(alice, args)), INVALID_ARGUMENT);
+    unchanged("arguments");
+
+    close(alice);
+    close(bob);
+}
+
+/// A server that cannot be reached: the listener ends on its own, and stop
+/// says why.
+#[test]
+fn listener_on_an_unreachable_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_and_bob(tmp.path(), 0);
+    assert_eq!(call!(epic_listener_current(alice)).unwrap(), no_listener());
+
+    // A port that takes connections and closes them at once.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in closed.incoming() {
             drop(stream);
         }
     });
     let host = cs("127.0.0.1");
-    let started = call!(epic_listener_start(alice, host.as_ptr(), port)).unwrap();
+    let started = call!(epic_listener_start(alice, host.as_ptr(), port, true)).unwrap();
     let id = u(&started["listener_id"]);
     assert_eq!(started["handle"], alice);
-    assert_eq!(call!(epic_listener_current()).unwrap(), started);
-
+    assert_eq!(
+        started["address"],
+        format!("{}@127.0.0.1:{port}", key(alice))
+    );
     assert!(wait_for_status(id, "exited", 20));
     // An ended listener stays registered until it is stopped or replaced.
-    assert_eq!(call!(epic_listener_current()).unwrap(), started);
-    let again = call!(epic_listener_start(bob, host.as_ptr(), port)).unwrap();
-    assert_eq!(again["handle"], bob);
+    assert_eq!(call!(epic_listener_current(alice)).unwrap(), started);
+    assert_eq!(call!(epic_listener_current(bob)).unwrap(), no_listener());
+    let again = call!(epic_listener_start(alice, host.as_ptr(), port, true)).unwrap();
     assert_ne!(again["listener_id"], started["listener_id"]);
-    assert_eq!(call!(epic_listener_current()).unwrap(), again);
+    assert_eq!(call!(epic_listener_current(alice)).unwrap(), again);
     assert_eq!(listener_status(id), "exited");
     let id = u(&again["listener_id"]);
     assert!(wait_for_status(id, "exited", 20));
     // Stopping it reports how it ended.
-    let stopped = call!(epic_listener_stop(id)).unwrap();
+    let stopped = stop(&again);
     assert_eq!(stopped["stopped"], true);
     let error = s(&stopped["error"]);
-    assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
-    assert!(error.contains("stopped on its own"), "{error}");
-    assert_eq!(call!(epic_listener_current()).unwrap(), NO_LISTENER());
+    assert!(error.contains(&format!("ws://127.0.0.1:{port}")), "{error}");
+    assert_eq!(call!(epic_listener_current(alice)).unwrap(), no_listener());
 
     // An id that names no listener reads as exited and stops as stopped.
     for gone in [id, 0, u64::MAX] {
@@ -822,42 +1124,47 @@ fn listener_on_an_unreachable_relay() {
         );
     }
 
+    // The server: a host name, without a scheme.
+    let e = call!(epic_listener_start(
+        alice,
+        cs("wss://box.example").as_ptr(),
+        0,
+        false
+    ))
+    .unwrap_err();
+    assert_eq!(e.0, INVALID_ARGUMENT, "{}", e.1);
+
     close(alice);
     close(bob);
 }
 
-/// A relay that takes the connection and says nothing: the listener runs,
-/// holds its wallet, and is cancelled when the wallet is closed.
+/// A listener holds its wallet and is the wallet's only one. It ends when
+/// it is stopped, when the server ends the connection and when its wallet
+/// is closed.
 #[test]
-fn closing_a_wallet_cancels_its_listener() {
-    let _turn = LISTENER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+fn a_listener_ends_with_its_wallet() {
     let tmp = tempfile::tempdir().unwrap();
     let (alice, bob) = alice_and_bob(tmp.path(), 0);
-    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = relay.local_addr().unwrap().port();
-    let held: Arc<Mutex<Option<Vec<TcpStream>>>> = Arc::new(Mutex::new(Some(Vec::new())));
-    let keep = held.clone();
-    thread::spawn(move || {
-        for stream in relay.incoming().flatten() {
-            // Kept open until the test lets go, dropped after that.
-            if let Some(open) = keep.lock().unwrap().as_mut() {
-                open.push(stream);
-            }
-        }
-    });
-
-    let host = cs("127.0.0.1");
-    let started = call!(epic_listener_start(alice, host.as_ptr(), port)).unwrap();
+    let server = Epicbox::start();
+    let started = server.listen(alice);
     let id = u(&started["listener_id"]);
-    assert!(wait_for_status(id, "running", 20));
-    assert_eq!(call!(epic_listener_current()).unwrap(), started);
 
-    // The one slot is taken, whichever wallet asks.
-    for wallet in [alice, bob] {
-        let e = call!(epic_listener_start(wallet, host.as_ptr(), port)).unwrap_err();
-        assert_eq!(e.0, WALLET_BUSY, "{}", e.1);
-        assert_eq!(e.1["details"], started);
-    }
+    // One listener per wallet: a second start names the first.
+    let host = cs("127.0.0.1");
+    let e = call!(epic_listener_start(alice, host.as_ptr(), server.port, true)).unwrap_err();
+    assert_eq!(e.0, WALLET_BUSY, "{}", e.1);
+    assert_eq!(e.1["details"], json!({"listener_id": id, "handle": alice}));
+    // Another wallet's listener is its own affair.
+    let bobs = server.listen(bob);
+    assert_eq!(stop(&bobs), json!({"stopped": true, "error": null}));
+    assert_eq!(call!(epic_listener_current(bob)).unwrap(), no_listener());
+    assert_eq!(listener_status(id), "running");
+
+    // Stopped and started again.
+    assert_eq!(stop(&started), json!({"stopped": true, "error": null}));
+    assert_eq!(listener_status(id), "exited");
+    let started = server.listen(alice);
+    let id = u(&started["listener_id"]);
 
     // The listener holds the wallet: it cannot be deleted from under it.
     let dir = cs(tmp.path().join("alice").to_str().unwrap());
@@ -865,26 +1172,18 @@ fn closing_a_wallet_cancels_its_listener() {
     assert_eq!(e.0, WALLET_BUSY, "{}", e.1);
     assert_eq!(listener_status(id), "running");
 
-    // Closing the wallet cancels the listener. The handle is gone at once;
-    // the listener goes when its connection to the relay ends.
+    // Closing the wallet cancels the listener. The handle is gone at once,
+    // the listener within its next look at the connection.
     close(alice);
     assert_eq!(
-        code_of(call!(epic_wallet_get_address(alice))),
+        code_of(call!(epic_wallet_get_address(alice, 0))),
         INVALID_HANDLE
     );
-    assert_eq!(listener_status(id), "stopping");
-    let e = call!(epic_listener_start(bob, host.as_ptr(), port)).unwrap_err();
-    assert_eq!(e.0, WALLET_BUSY, "{}", e.1);
-
-    // The relay lets go: the listener ends, and stop reports that it ended
-    // because it was cancelled.
-    *held.lock().unwrap() = None;
-    assert!(wait_for_status(id, "exited", 90));
+    assert!(wait_for_status(id, "exited", 20));
     assert_eq!(
         call!(epic_listener_stop(id)).unwrap(),
         json!({"stopped": true, "error": null})
     );
-    assert_eq!(call!(epic_listener_current()).unwrap(), NO_LISTENER());
 
     // With the listener gone the wallet's directory is free again.
     let alice = test_wallet(
@@ -904,8 +1203,7 @@ fn argument_errors() {
     let some = cs("x");
     let args = cs(&json!({"amount": EPIC, "min_confirms": 1}).to_string());
 
-    // Handles that name no wallet. 0 means "no wallet" to the slatepack
-    // functions, which is not an error there.
+    // Handles that name no wallet.
     for h in [0u64, 12345] {
         assert_eq!(code_of(estimate(h, EPIC)), INVALID_HANDLE);
         assert_eq!(code_of(call!(epic_txs_get(h, false))), INVALID_HANDLE);
@@ -926,9 +1224,12 @@ fn argument_errors() {
             INVALID_HANDLE
         );
         assert_eq!(code_of(cancel(h, 0, None)), INVALID_HANDLE);
+        assert_eq!(
+            code_of(call!(epic_listener_start(h, ptr::null(), 0, false))),
+            INVALID_HANDLE
+        );
+        assert_eq!(call!(epic_listener_current(h)).unwrap(), no_listener());
     }
-    assert_eq!(code_of(encode(12345, "{}", None)), INVALID_HANDLE);
-    assert_eq!(code_of(decode(12345, "x")), INVALID_HANDLE);
 
     // NULL pointers.
     assert_eq!(
@@ -945,19 +1246,6 @@ fn argument_errors() {
     );
     assert_eq!(
         code_of(call!(epic_tx_finalize(alice, ptr::null()))),
-        INVALID_ARGUMENT
-    );
-    assert_eq!(
-        code_of(call!(epic_slatepack_encode(
-            alice,
-            AUTOMATED,
-            ptr::null(),
-            ptr::null()
-        ))),
-        INVALID_ARGUMENT
-    );
-    assert_eq!(
-        code_of(call!(epic_slatepack_decode(alice, AUTOMATED, ptr::null()))),
         INVALID_ARGUMENT
     );
 
@@ -1003,11 +1291,11 @@ fn argument_errors() {
     }
 
     // Funds. The details carry libwallet's numbers.
-    let e = estimate(alice, 100 * EPIC).unwrap_err();
+    let e = estimate(alice, 1000 * EPIC).unwrap_err();
     assert_eq!(e.0, INSUFFICIENT_FUNDS, "{}", e.1);
     assert_eq!(u(&e.1["details"]["available"]), spendable, "{}", e.1);
-    assert!(u(&e.1["details"]["required"]) > 100 * EPIC, "{}", e.1);
-    let e = init_send(alice, json!({"amount": 100 * EPIC, "min_confirms": 1})).unwrap_err();
+    assert!(u(&e.1["details"]["required"]) > 1000 * EPIC, "{}", e.1);
+    let e = init_send(alice, json!({"amount": 1000 * EPIC, "min_confirms": 1})).unwrap_err();
     assert_eq!(e.0, INSUFFICIENT_FUNDS, "{}", e.1);
     assert_eq!(u(&e.1["details"]["available"]), spendable, "{}", e.1);
     // Without min_confirms an output needs 10 confirmations, and the chain
@@ -1020,45 +1308,10 @@ fn argument_errors() {
         INSUFFICIENT_FUNDS
     );
 
-    // Slates and slatepacks that are not.
+    // Slates that are not.
     for bad in ["{}", "nope", ""] {
         assert_eq!(code_of(receive(bob, bad)), SLATE, "{bad}");
         assert_eq!(code_of(finalize(alice, bad)), SLATE, "{bad}");
-        assert_eq!(code_of(encode(alice, bad, None)), SLATE, "{bad}");
-        assert_eq!(code_of(encode(0, bad, None)), SLATE, "{bad}");
-    }
-    for bad in [
-        "hello",
-        "",
-        "BEGINSLATE_BIN. ENDSLATE_BIN.",
-        // epic-wallet panics on this one, a frame with too little in it.
-        "BEGINSLATE_BIN. nope. ENDSLATE_BIN.",
-        "BEGINSLATEPACK. nope. ENDSLATEPACK.",
-        "BEGINSLATE_BIN. 3sGbg7gpbbwihXc Yu1oNsYmCg12hEw. ENDSLATE_BIN.",
-    ] {
-        for h in [0, bob] {
-            let e = decode(h, bad).unwrap_err();
-            assert_eq!(e.0, SLATE, "{bad}: {}", e.1);
-        }
-    }
-    for bad_network in [4u8, 9] {
-        assert_eq!(
-            code_of(call!(epic_slatepack_decode(
-                0,
-                bad_network,
-                cs("hello").as_ptr()
-            ))),
-            INVALID_ARGUMENT
-        );
-        assert_eq!(
-            code_of(call!(epic_slatepack_encode(
-                0,
-                bad_network,
-                cs("{}").as_ptr(),
-                ptr::null()
-            ))),
-            INVALID_ARGUMENT
-        );
     }
 
     // Which transaction to cancel.

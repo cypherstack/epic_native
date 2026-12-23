@@ -1,13 +1,16 @@
 //! Transaction entry points: fee estimate, history, the slate flow in three
-//! steps (init, receive, finalize), the synchronous send over Epicbox or
+//! steps (init, receive, finalize), the send to an Epicbox address or over
 //! HTTP, and cancel.
 //!
-//! Each entry point makes the libwallet calls flutter_libepic made for the
-//! same step, in the same order, so a wallet behaves the same on either
-//! plugin. The sends go through epic-wallet's Owner API, whose
-//! `init_send_tx` does the whole exchange: build the slate, hand it to the
-//! other wallet, check what comes back, lock the outputs, finalize and
-//! post.
+//! Each entry point makes the libwallet calls flutter_libepiccash made for
+//! the same step, in the same order, so a wallet behaves the same on either
+//! plugin. Two things differ. The send over HTTP goes through epic-wallet's
+//! Owner API as it did there, but is told that the node is synced: the
+//! plugin passed false, on which epic-wallet refuses every HTTP send with
+//! "Node not synchronized". The send to an Epicbox address posts the slate
+//! over this crate's own connection (`epicbox::send_slate`) in place of
+//! epic-wallet's sender, which leaves a thread and a connection behind for
+//! each send.
 //!
 //! Locking: libwallet's `&mut WalletBackend` functions run with the wallet
 //! mutex held (`with_backend`). Functions that take the wallet `Arc`
@@ -17,17 +20,19 @@
 //! coinbase.
 
 use std::os::raw::c_char;
-use std::sync::mpsc;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc, PoisonError};
 
-use epic_keychain::ExtKeychain;
-use epic_util::secp::key::SecretKey;
-use epic_util::ToHex;
 use epic_wallet_api::Owner;
 use epic_wallet_libwallet::api_impl::{foreign, owner};
 use epic_wallet_libwallet::{
-    Error as LibwalletError, InitTxArgs, InitTxSendArgs, NodeClient, Slate, TxLogEntry,
-    TxLogEntryType, WalletBackend,
+    Address, EpicboxAddress, Error as LibwalletError, InitTxArgs, InitTxSendArgs, NodeClient,
+    Slate, SlateVersion, TxLogEntry, TxLogEntryType, VersionedSlate, WalletBackend,
 };
+use epic_wallet_util::epic_keychain::ExtKeychain;
+use epic_wallet_util::epic_util::secp::key::SecretKey;
+use epic_wallet_util::epic_util::to_hex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,12 +40,14 @@ use uuid::Uuid;
 
 use crate::address::parse_address;
 use crate::config::FfiNodeClient;
+use crate::epicbox::{send_slate, EpicboxServer};
 use crate::error::{
-    json_u64, read_opt_nonempty, read_str, to_json, EpicError, EpicErrorCode, EpicFfiResult,
+    caught_panic, json_u64, read_opt_nonempty, read_str, to_json, EpicError, EpicErrorCode,
+    EpicFfiResult,
 };
 use crate::handle::{get_session, WalletLc, WalletSession};
 
-type Backend = dyn WalletBackend<'static, FfiNodeClient, ExtKeychain>;
+type Backend = dyn WalletBackend<'static, FfiNodeClient, ExtKeychain> + 'static;
 
 type OwnerApi = Owner<WalletLc, FfiNodeClient, ExtKeychain>;
 
@@ -48,24 +55,13 @@ type OwnerApi = Owner<WalletLc, FfiNodeClient, ExtKeychain>;
 const DEFAULT_MIN_CONFIRMS: u64 = 10;
 
 /// Most outputs one transaction selects, and the number of change outputs
-/// it makes. The values flutter_libepic sent with.
+/// it makes. The values flutter_libepiccash sent with.
 const MAX_OUTPUTS: u32 = 500;
 const NUM_CHANGE_OUTPUTS: u32 = 1;
 
-/// Number of outputs the recipient makes.
-const RECIPIENT_OUTPUTS: usize = 1;
-
-/// The account flutter_libepic spent from. A wallet without an account of
-/// this name spends from its active account.
-const SOURCE_ACCOUNT: &str = "default";
-
-/// The address tag libwallet stores on the log entry of a send that leaves
-/// the wallet as a slate.
-const OFFLINE_ADDRESS_TAG: &str = "offline";
-
-/// Blocks added to the chain height for the `ttl_cutoff_height` written
-/// into the JSON of a slate that has none, about one day.
-const DEFAULT_TTL_BLOCKS: u64 = 1440;
+/// The account flutter_libepiccash spent from and received to. A wallet
+/// without an account of this name uses its active account.
+const ACCOUNT: &str = "default";
 
 /// Largest amount accepted, in base units (2^63 - 1, the same limit the Dart
 /// package applies). libwallet adds the fee to the amount without an
@@ -98,13 +94,16 @@ fn with_backend<T>(
     f(&mut **backend, mask.as_ref())
 }
 
-/// epic-wallet's Owner API over the session's wallet. It is given a status
-/// channel so that it does not start a logging thread of its own; nothing
-/// reads the channel, and libwallet ignores a status message it cannot
-/// send.
-fn owner_api(session: &WalletSession) -> OwnerApi {
+/// epic-wallet's Owner API over the session's wallet, for the send over
+/// HTTP. It is given a status channel so that it does not start a logging
+/// thread of its own; nothing reads the channel, and libwallet ignores a
+/// status message it cannot send. The flag says the node is synced, without
+/// which epic-wallet's HTTP sender refuses to send.
+fn owner_api(session: &WalletSession) -> (OwnerApi, Arc<AtomicBool>) {
     let (status, _) = mpsc::channel();
-    Owner::new(session.wallet.clone(), Some(status), None)
+    let node_synced = Arc::new(AtomicBool::new(true));
+    let api = Owner::new(session.wallet.clone(), Some(status), node_synced.clone());
+    (api, node_synced)
 }
 
 fn parse_args<T: DeserializeOwned>(ptr: *const c_char, name: &str) -> Result<T, EpicError> {
@@ -125,17 +124,31 @@ fn with_slate_id(mut e: EpicError, slate_id: &Uuid) -> EpicError {
     e
 }
 
-/// Maps an error of the Owner API's send. It reports a failure to reach
-/// the other wallet as text in a GenericError or a ClientCallback, which
-/// would read as an internal or a node error: those become Http.
+/// Maps an error of the send over HTTP. epic-wallet reports a failure to
+/// reach or to understand the other wallet as text in a ClientCallback or a
+/// GenericError, which would read as a node or an internal error: those
+/// become Http. So does SlateDeser, which here is its sender finding no
+/// slate in the other wallet's answer; the answer's own error is not kept.
 fn send_error(e: LibwalletError) -> EpicError {
+    const OTHER_WALLET: [&str; 7] = [
+        "Performing version check",
+        "Posting transaction slate",
+        "Posting transaction: Error",
+        "Other wallet",
+        "Unable to negotiate slate format",
+        "Payment proof requested",
+        "Invalid wallet comm type",
+    ];
     let other_wallet = match &e {
-        LibwalletError::GenericError(m) => {
-            m.starts_with("Unable to create a sender")
-                || m.starts_with("Unable to get other wallet info")
+        LibwalletError::ClientCallback(m) | LibwalletError::GenericError(m) => {
+            OTHER_WALLET.iter().any(|start| m.contains(start))
         }
-        LibwalletError::ClientCallback(m) => {
-            m.starts_with("Unable to send slate") || m == "unsupported payment method"
+        LibwalletError::WalletComms(_) => true,
+        LibwalletError::SlateDeser => {
+            return EpicError::new(
+                EpicErrorCode::Http,
+                "the other wallet did not return a slate: it refused the transaction",
+            )
         }
         _ => false,
     };
@@ -175,36 +188,15 @@ pub(crate) fn tx_selector(
     Ok((id, slate))
 }
 
-/// The chain height from the wallet's node, if it answers.
-fn chain_height(session: &WalletSession) -> Option<u64> {
-    let client = session.node_client().ok()?;
-    client.get_chain_tip().ok().map(|tip| tip.0)
-}
-
-/// A slate as the JSON this package hands out, which is the JSON
-/// flutter_libepic handed out: libwallet's own serialization with three
-/// values set for the wallets that read it (epic713 and EPIC-Qt).
-/// `version_info.block_header_version` is 1, `compact_slate` is true, and a
-/// slate without a `ttl_cutoff_height` gets one of `DEFAULT_TTL_BLOCKS`
-/// past `tip`, or past the slate's own height when there is no tip.
-pub(crate) fn slate_json_out(slate: &Slate, tip: Option<u64>) -> Result<String, EpicError> {
-    let mut json = serde_json::to_value(slate)?;
-    if let Some(info) = json.get_mut("version_info").and_then(Value::as_object_mut) {
-        info.insert("block_header_version".to_owned(), Value::from(1));
-    }
-    if json.get("ttl_cutoff_height").is_none_or(Value::is_null) {
-        let base = tip
-            .or_else(|| json.get("height").and_then(Value::as_u64))
-            .unwrap_or(0);
-        json["ttl_cutoff_height"] = Value::from(base.saturating_add(DEFAULT_TTL_BLOCKS));
-    }
-    json["compact_slate"] = Value::Bool(true);
-    Ok(serde_json::to_string(&json)?)
+/// A slate as the JSON this package hands out: libwallet's own
+/// serialization, which is what flutter_libepiccash handed out.
+pub(crate) fn slate_json_out(slate: &Slate) -> Result<String, EpicError> {
+    Ok(serde_json::to_string(slate)?)
 }
 
 /// Parses slate JSON of any version libwallet reads.
 pub(crate) fn parse_slate(slate_json: &str) -> Result<Slate, EpicError> {
-    Ok(Slate::deserialize_upgrade_plain(slate_json)?)
+    Ok(Slate::deserialize_upgrade(slate_json)?)
 }
 
 /// What the slate functions return.
@@ -214,7 +206,7 @@ struct SlateOut {
     amount: u64,
     fee: u64,
     /// Commitment of the first output of the slate's transaction, the value
-    /// flutter_libepic returned as the commit id.
+    /// flutter_libepiccash returned as the commit id.
     commit_id: Option<String>,
     slate_json: String,
     /// Only `epic_tx_finalize` sets it.
@@ -223,17 +215,17 @@ struct SlateOut {
 }
 
 fn first_output_commit(slate: &Slate) -> Option<String> {
-    let tx = slate.tx.as_ref()?;
-    tx.body.outputs.first().map(|o| o.commitment().0.to_hex())
+    let output = slate.tx.outputs().first()?;
+    Some(to_hex(output.commitment().0.to_vec()))
 }
 
-fn slate_out(session: &WalletSession, slate: &Slate) -> Result<SlateOut, EpicError> {
+fn slate_out(slate: &Slate) -> Result<SlateOut, EpicError> {
     Ok(SlateOut {
         slate_id: slate.id.to_string(),
         amount: json_u64(slate.amount),
         fee: json_u64(slate.fee),
         commit_id: first_output_commit(slate),
-        slate_json: slate_json_out(slate, chain_height(session))?,
+        slate_json: slate_json_out(slate)?,
         posted: None,
     })
 }
@@ -275,7 +267,7 @@ pub extern "C" fn epic_tx_estimate_fee(
         // With estimate_only libwallet adds no inputs to the slate and
         // reports the value of the selected inputs as its amount.
         let slate = with_backend(&session, |w, mask| {
-            Ok(owner::init_send_tx(w, mask, &args, false, RECIPIENT_OUTPUTS)?)
+            Ok(owner::init_send_tx(w, mask, args, false)?)
         })?;
         to_json(&EstimateOut {
             fee: json_u64(slate.fee),
@@ -292,15 +284,15 @@ struct TxOut {
     slate_id: Option<String>,
     #[serde(rename = "type")]
     tx_type: &'static str,
-    /// The other party as libwallet recorded it: an Epicbox address, a URL
-    /// or a tag such as "offline".
+    /// The other party as libwallet recorded it: the Epicbox address a send
+    /// went to or a slate came from. Null for a transaction that was
+    /// exchanged as slates or over HTTP.
     address: Option<String>,
     creation_ts: String,
     confirmation_ts: Option<String>,
     confirmed: bool,
-    /// Height of the transaction's confirmed output; 0 until libwallet has
-    /// seen one.
-    output_height: u64,
+    /// Height of the block that confirmed the transaction.
+    confirmation_height: Option<u64>,
     num_inputs: usize,
     num_outputs: usize,
     amount_credited: u64,
@@ -314,7 +306,8 @@ struct TxOut {
     stored_tx: Option<String>,
     kernel_excess: Option<String>,
     kernel_lookup_min_height: Option<u64>,
-    reverted_after_secs: Option<u64>,
+    /// libwallet's stored payment proof data, if the transaction has any.
+    payment_proof: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -330,7 +323,9 @@ fn tx_type_name(t: &TxLogEntryType) -> &'static str {
         TxLogEntryType::TxSent => "TxSent",
         TxLogEntryType::TxReceivedCancelled => "TxReceivedCancelled",
         TxLogEntryType::TxSentCancelled => "TxSentCancelled",
-        TxLogEntryType::TxReverted => "TxReverted",
+        TxLogEntryType::TxSentMempool => "TxSentMempool",
+        TxLogEntryType::TxReceivedMempool => "TxReceivedMempool",
+        TxLogEntryType::TxSentCreated => "TxSentCreated",
     }
 }
 
@@ -344,16 +339,21 @@ fn tx_out(t: TxLogEntry) -> Result<TxOut, EpicError> {
         ),
         None => None,
     };
+    let payment_proof = t
+        .payment_proof
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()?;
     Ok(TxOut {
         id: t.id,
         parent_key_id: t.parent_key_id.to_hex(),
         slate_id: t.tx_slate_id.map(|u| u.to_string()),
         tx_type: tx_type_name(&t.tx_type),
-        address: t.address,
+        address: t.public_addr,
         creation_ts: t.creation_ts.to_rfc3339(),
         confirmation_ts: t.confirmation_ts.map(|ts| ts.to_rfc3339()),
         confirmed: t.confirmed,
-        output_height: json_u64(t.output_height),
+        confirmation_height: t.confirmation_height.map(json_u64),
         num_inputs: t.num_inputs,
         num_outputs: t.num_outputs,
         amount_credited: json_u64(t.amount_credited),
@@ -362,9 +362,9 @@ fn tx_out(t: TxLogEntry) -> Result<TxOut, EpicError> {
         ttl_cutoff_height: t.ttl_cutoff_height.map(json_u64),
         messages,
         stored_tx: t.stored_tx,
-        kernel_excess: t.kernel_excess.map(|c| c.0.to_hex()),
+        kernel_excess: t.kernel_excess.map(|c| to_hex(c.0.to_vec())),
         kernel_lookup_min_height: t.kernel_lookup_min_height.map(json_u64),
-        reverted_after_secs: t.reverted_after.map(|d| d.as_secs()),
+        payment_proof,
     })
 }
 
@@ -377,7 +377,7 @@ pub extern "C" fn epic_txs_get(handle: u64, refresh_from_node: bool) -> EpicFfiR
             session.require_network()?;
         }
         let mask = session.mask();
-        let (refreshed, txs) = owner::retrieve_txs(
+        let found = owner::retrieve_txs(
             session.wallet.clone(),
             mask.as_ref(),
             &None,
@@ -385,10 +385,12 @@ pub extern "C" fn epic_txs_get(handle: u64, refresh_from_node: bool) -> EpicFfiR
             None,
             None,
             None,
+            None,
+            None,
         )?;
-        let txs = txs.into_iter().map(tx_out).collect::<Result<Vec<_>, _>>()?;
+        let txs = found.txs.into_iter().map(tx_out).collect::<Result<Vec<_>, _>>()?;
         to_json(&TxsOut {
-            refreshed_from_node: refreshed,
+            refreshed_from_node: found.refresh_from_node,
             txs,
         })
     }
@@ -411,6 +413,14 @@ struct SendArgs {
     /// Where `epic_tx_send` sends: an Epicbox address or an http(s) URL.
     #[serde(default)]
     address: Option<String>,
+    /// The Epicbox server this wallet posts a slate through, as for
+    /// `epic_listener_start`. Only a send to an Epicbox address reads them.
+    #[serde(default)]
+    epicbox_domain: Option<String>,
+    #[serde(default)]
+    epicbox_port: Option<u16>,
+    #[serde(default)]
+    epicbox_protocol_unsecure: Option<bool>,
 }
 
 impl SendArgs {
@@ -422,8 +432,6 @@ impl SendArgs {
     /// anything is built or locked.
     fn check(&self) -> Result<(), EpicError> {
         check_amount(self.amount)?;
-        // The Owner API refuses 0 as well, after it has refreshed the
-        // wallet from the node.
         if self.min_confirms() == 0 {
             return Err(EpicError::invalid_argument(
                 "min_confirms must be at least 1",
@@ -432,15 +440,25 @@ impl SendArgs {
         Ok(())
     }
 
+    fn epicbox_server(&self) -> Result<EpicboxServer, EpicError> {
+        EpicboxServer::new(
+            self.epicbox_domain.as_deref(),
+            self.epicbox_port.unwrap_or(0),
+            self.epicbox_protocol_unsecure.unwrap_or(false),
+        )
+    }
+
+    /// flutter_libepiccash stored the note it was given even when it was
+    /// empty, so an empty message stays one.
     fn init_tx_args(&self, send_args: Option<InitTxSendArgs>) -> InitTxArgs {
         InitTxArgs {
-            src_acct_name: Some(SOURCE_ACCOUNT.to_owned()),
+            src_acct_name: Some(ACCOUNT.to_owned()),
             amount: self.amount,
             minimum_confirmations: self.min_confirms(),
             max_outputs: MAX_OUTPUTS,
             num_change_outputs: NUM_CHANGE_OUTPUTS,
             selection_strategy_is_use_all: self.selection_strategy_is_all.unwrap_or(false),
-            message: self.message.clone().filter(|m| !m.is_empty()),
+            message: self.message.clone(),
             send_args,
             ..Default::default()
         }
@@ -461,33 +479,28 @@ pub unsafe extern "C" fn epic_tx_init_send(handle: u64, args_json: *const c_char
         session.require_network()?;
         let args: SendArgs = parse_args(args_json, "args_json")?;
         args.check()?;
-        let mask = session.mask();
-        let slate = owner_api(&session).init_send_tx(
-            mask.as_ref(),
-            &args.init_tx_args(None),
-            RECIPIENT_OUTPUTS,
-        )?;
-        with_backend(&session, |w, mask| {
-            Ok(owner::tx_lock_outputs(
-                w,
-                mask,
-                &slate,
-                Some(OFFLINE_ADDRESS_TAG.to_owned()),
-                0,
-                false,
-            )?)
-        })
-        .map_err(|e| with_slate_id(e, &slate.id))?;
-        to_json(&slate_out(&session, &slate).map_err(|e| with_slate_id(e, &slate.id))?)
+        let slate = with_backend(&session, |w, mask| {
+            let slate = owner::init_send_tx(w, mask, args.init_tx_args(None), false)?;
+            owner::tx_lock_outputs(w, mask, &slate, 0, None)
+                .map_err(|e| with_slate_id(e.into(), &slate.id))?;
+            Ok(slate)
+        })?;
+        to_json(&slate_out(&slate).map_err(|e| with_slate_id(e, &slate.id))?)
     }
 }
 
-/// Sends to an Epicbox address or an http(s) URL and waits for the other
-/// wallet: the slate goes out, its answer is checked, finalized and posted
-/// in this one call. `args_json` is `epic_tx_init_send`'s plus the required
-/// `"address"`. A send to an Epicbox address needs the wallet's listener
-/// running. Returns `{"slate_id", "amount", "fee", "commit_id",
-/// "slate_json"}` of the finalized slate.
+/// Sends to an Epicbox address or to an http(s) URL. `args_json` is
+/// `epic_tx_init_send`'s plus the required `"address"` and, for an Epicbox
+/// address, the server this wallet posts through: `"epicbox_domain"`,
+/// `"epicbox_port"` and `"epicbox_protocol_unsecure"`, read as
+/// `epic_listener_start` reads them. Returns
+/// `{"slate_id", "amount", "fee", "commit_id", "slate_json"}`.
+///
+/// Over HTTP the call waits for the other wallet: the slate goes out, its
+/// answer is checked, finalized and posted, and the slate returned is the
+/// finalized one. To an Epicbox address the call posts the slate, locks its
+/// inputs and returns the slate as it was posted; the other wallet's answer
+/// arrives at this wallet's listener, which finalizes and posts it.
 // # Safety
 // Every pointer argument must be NULL or point to a NUL-terminated string
 // that stays valid and unchanged until the call returns.
@@ -504,23 +517,60 @@ pub unsafe extern "C" fn epic_tx_send(handle: u64, args_json: *const c_char) -> 
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .ok_or_else(|| EpicError::invalid_argument("address is required"))?;
-        let send_args = InitTxSendArgs {
-            method: parse_address(address)?.kind.to_owned(),
-            dest: address.to_owned(),
-            apisecret: None,
-            finalize: true,
-            post_tx: true,
-            fluff: true,
-        };
-        let mask = session.mask();
-        let slate = owner_api(&session)
-            .init_send_tx(
-                mask.as_ref(),
-                &args.init_tx_args(Some(send_args)),
-                RECIPIENT_OUTPUTS,
-            )
-            .map_err(send_error)?;
-        to_json(&slate_out(&session, &slate).map_err(|e| with_slate_id(e, &slate.id))?)
+
+        if parse_address(address)?.kind == "http" {
+            let send_args = InitTxSendArgs {
+                method: "http".to_owned(),
+                dest: address.to_owned(),
+                finalize: true,
+                post_tx: true,
+                fluff: true,
+            };
+            let mask = session.mask();
+            let (api, node_synced) = owner_api(&session);
+            let sent = catch_unwind(AssertUnwindSafe(|| {
+                api.init_send_tx(mask.as_ref(), args.init_tx_args(Some(send_args)), node_synced)
+            }));
+            let slate = match sent {
+                Ok(result) => result.map_err(send_error)?,
+                // epic-wallet's HTTP sender unwraps what it reads from the
+                // other wallet, so an answer that is not the JSON-RPC it
+                // expects ends here. That is before the wallet locks
+                // anything.
+                Err(payload) => {
+                    return Err(EpicError::new(
+                        EpicErrorCode::Http,
+                        format!(
+                            "the other wallet's answer could not be read ({})",
+                            caught_panic(payload).message
+                        ),
+                    ))
+                }
+            };
+            return to_json(&slate_out(&slate).map_err(|e| with_slate_id(e, &slate.id))?);
+        }
+
+        let to = EpicboxAddress::from_str(address)?;
+        let server = args.epicbox_server()?;
+        let slate = with_backend(&session, |w, mask| {
+            Ok(owner::init_send_tx(w, mask, args.init_tx_args(None), false)?)
+        })?;
+        // epic-wallet posts the slate as version 2 and goes on with what
+        // that version holds.
+        let posted = VersionedSlate::into_version(slate, SlateVersion::V2);
+        // The listener waits for this before it finalizes an answer.
+        let sending = session
+            .epicbox_send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        send_slate(&session, &server, &posted, &to)?;
+        let slate: Slate = posted.into();
+        with_backend(&session, |w, mask| {
+            Ok(owner::tx_lock_outputs(w, mask, &slate, 0, Some(address.to_owned()))?)
+        })
+        .map_err(|e| with_slate_id(e, &slate.id))?;
+        drop(sending);
+        to_json(&slate_out(&slate).map_err(|e| with_slate_id(e, &slate.id))?)
     }
 }
 
@@ -534,15 +584,11 @@ pub unsafe extern "C" fn epic_tx_send(handle: u64, args_json: *const c_char) -> 
 pub unsafe extern "C" fn epic_tx_receive(handle: u64, slate_json: *const c_char) -> EpicFfiResult {
     ffi_guard! {
         let session = get_session(handle)?;
-        session.require_network()?;
         let slate = parse_slate(read_str(&slate_json, "slate_json")?)?;
         let received = with_backend(&session, |w, mask| {
-            let (slate, _context) = foreign::receive_tx(
-                w, mask, &slate, None, None, None, &None, None, false, true,
-            )?;
-            Ok(slate)
+            Ok(foreign::receive_tx(w, mask, &slate, Some(ACCOUNT), None, None, false)?)
         })?;
-        to_json(&slate_out(&session, &received).map_err(|e| with_slate_id(e, &received.id))?)
+        to_json(&slate_out(&received).map_err(|e| with_slate_id(e, &received.id))?)
     }
 }
 
@@ -560,24 +606,19 @@ pub unsafe extern "C" fn epic_tx_finalize(handle: u64, slate_json: *const c_char
         session.require_network()?;
         let slate = parse_slate(read_str(&slate_json, "slate_json")?)?;
         let finalized = with_backend(&session, |w, mask| {
-            let (slate, _context) = owner::finalize_tx(w, mask, &slate, true, false)?;
-            Ok(slate)
+            Ok(owner::finalize_tx(w, mask, &slate)?)
         })?;
-        let posted = match finalized.tx.as_ref() {
-            Some(tx) => match session.node_client().and_then(|c| Ok(c.post_tx(tx, true)?)) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::warn!("slate {}: posting failed: {}", finalized.id, e.message);
-                    false
-                }
-            },
-            None => {
-                log::warn!("slate {}: nothing to post", finalized.id);
+        let posted = match session
+            .node_client()
+            .and_then(|c| Ok(c.post_tx(&finalized.tx, true)?))
+        {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("slate {}: posting failed: {}", finalized.id, e.message);
                 false
             }
         };
-        let mut out =
-            slate_out(&session, &finalized).map_err(|e| with_slate_id(e, &finalized.id))?;
+        let mut out = slate_out(&finalized).map_err(|e| with_slate_id(e, &finalized.id))?;
         out.posted = Some(posted);
         to_json(&out)
     }
@@ -630,23 +671,35 @@ mod tests {
         assert!(!tx.selection_strategy_is_use_all);
         assert_eq!(tx.src_acct_name.as_deref(), Some("default"));
         assert!(tx.message.is_none() && tx.send_args.is_none());
+        let server = args.epicbox_server().unwrap();
+        assert_eq!(server.url(), "wss://epicbox.epiccash.com:443");
 
-        // null means the default, and an empty message is no message.
+        // null means the default, and an empty message stays a message.
         let args: SendArgs = serde_json::from_str(
             r#"{"amount": 5, "min_confirms": null, "selection_strategy_is_all": null,
-                "message": "", "address": null, "unknown": 1}"#,
+                "message": "", "address": null, "epicbox_domain": null,
+                "epicbox_port": null, "epicbox_protocol_unsecure": null, "unknown": 1}"#,
         )
         .unwrap();
         assert!(args.check().is_ok());
-        assert!(args.init_tx_args(None).message.is_none());
+        assert_eq!(args.init_tx_args(None).message.as_deref(), Some(""));
+        assert_eq!(args.epicbox_server().unwrap(), server);
 
-        let args: SendArgs =
-            serde_json::from_str(r#"{"amount": 5, "min_confirms": 0, "message": "hi"}"#).unwrap();
+        let args: SendArgs = serde_json::from_str(
+            r#"{"amount": 5, "min_confirms": 0, "message": "hi",
+                "epicbox_domain": "box.example", "epicbox_port": 13420,
+                "epicbox_protocol_unsecure": true}"#,
+        )
+        .unwrap();
         assert_eq!(
             args.check().unwrap_err().code,
             EpicErrorCode::InvalidArgument
         );
         assert_eq!(args.init_tx_args(None).message.as_deref(), Some("hi"));
+        assert_eq!(
+            args.epicbox_server().unwrap().url(),
+            "ws://box.example:13420"
+        );
 
         let args: SendArgs = serde_json::from_str(r#"{"amount": 0}"#).unwrap();
         assert_eq!(
@@ -683,9 +736,15 @@ mod tests {
     #[test]
     fn a_failed_exchange_is_an_http_error() {
         for e in [
-            LibwalletError::GenericError("Unable to create a sender, x".into()),
-            LibwalletError::GenericError("Unable to get other wallet info, x".into()),
-            LibwalletError::ClientCallback("Unable to send slate 1 with epicbox, x".into()),
+            LibwalletError::ClientCallback(
+                "Performing version check (is recipient listening?): x".into(),
+            ),
+            LibwalletError::ClientCallback(
+                "Posting transaction slate (is recipient listening?): x".into(),
+            ),
+            LibwalletError::ClientCallback("Other wallet reports unrecognized API format.".into()),
+            LibwalletError::GenericError("Invalid wallet comm type and destination. x".into()),
+            LibwalletError::WalletComms("x".into()),
         ] {
             assert_eq!(send_error(e).code, EpicErrorCode::Http);
         }

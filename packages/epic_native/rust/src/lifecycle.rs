@@ -6,18 +6,18 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
-use epic_keychain::mnemonic;
-use epic_keychain::ExtKeychain;
-use epic_util::secp::key::SecretKey;
-use epic_util::ZeroingString;
 use epic_wallet_config::EPIC_WALLET_DIR;
 use epic_wallet_impls::DefaultWalletImpl;
 use epic_wallet_libwallet::{Error as LibwalletError, WalletInst};
+use epic_wallet_util::epic_keychain::mnemonic;
+use epic_wallet_util::epic_keychain::ExtKeychain;
+use epic_wallet_util::epic_util::secp::key::SecretKey;
+use epic_wallet_util::epic_util::ZeroingString;
 use rand::RngCore;
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{claim_chain_type, FfiNodeClient, NodeSettings, WalletConfig};
+use crate::config::{FfiNodeClient, NetworkLease, NodeSettings, WalletConfig};
 use crate::error::{
     caught_panic, log_caught_panic, read_opt_nonempty, read_opt_secret, read_secret, read_str,
     to_json, to_secret_json, EpicError, EpicErrorCode, EpicFfiResult,
@@ -32,9 +32,13 @@ use crate::handle::{
 /// constant in a private module).
 pub const SEED_FILE: &str = "wallet.seed";
 
-/// Directory of the wallet database inside `wallet_data` (libwallet's
-/// `DB_DIR`; the LMDB files live below it).
+/// Directory of the wallet database inside `wallet_data` (impls' `DB_DIR`;
+/// the SQLite file is `db/sqlite/epic.db`).
 const DB_DIR: &str = "db";
+
+/// Directory of the stored transactions inside `wallet_data` (impls'
+/// `TX_SAVE_DIR`).
+const TX_SAVE_DIR: &str = "saved_txs";
 
 /// Start of `DefaultLCProvider::open_wallet`'s message when `wallet.seed`
 /// cannot be read or decrypted; the cause follows it.
@@ -90,7 +94,7 @@ pub(crate) fn check_data_dir_name(data_dir: &Path) -> Result<(), EpicError> {
 
 /// Builds the lifecycle provider on the canonical data directory, optionally
 /// creates the seed and database, and opens the wallet with a keychain mask.
-/// The caller holds the directory lease and has set the thread's chain type.
+/// The caller holds the directory lease and the network lease.
 pub(crate) fn open_backend(
     client: FfiNodeClient,
     data_dir: &Path,
@@ -108,14 +112,25 @@ pub(crate) fn open_backend(
         lc.set_top_level_directory(top)?;
         match mode {
             OpenMode::Create { mnemonic } => {
-                lc.create_wallet(None, mnemonic, 32, password.clone(), false, None)?;
+                lc.create_wallet(None, mnemonic, 32, password.clone(), false)?;
+                // The provider does not look at the result of writing the
+                // seed file.
+                if !data_dir.join(SEED_FILE).is_file() {
+                    return Err(EpicError::new(
+                        EpicErrorCode::Lifecycle,
+                        format!("{SEED_FILE} could not be written"),
+                    ));
+                }
             }
             OpenMode::Open => check_seed_file(data_dir)?,
         }
-        lc.open_wallet(None, password, true, false, None)
+        lc.open_wallet(None, password, true, false)
             .map_err(|e| seed_error(e, OPEN_SEED_FAILED, data_dir))?
     };
-    Ok((Arc::new(epic_util::Mutex::new(wallet)), mask))
+    Ok((
+        Arc::new(epic_wallet_util::epic_util::Mutex::new(wallet)),
+        mask,
+    ))
 }
 
 /// Checks a mnemonic without echoing any of its words in the error.
@@ -161,7 +176,10 @@ fn seed_open_error(data_dir: &Path) -> EpicError {
             EpicErrorCode::WalletNotFound,
             format!("{SEED_FILE} is missing from the wallet directory"),
         ),
-        Err(e) => EpicError::new(EpicErrorCode::Io, format!("could not read {SEED_FILE}: {e}")),
+        Err(e) => EpicError::new(
+            EpicErrorCode::Io,
+            format!("could not read {SEED_FILE}: {e}"),
+        ),
         Ok(bytes) if seed_shape_ok(&bytes) => {
             EpicError::new(EpicErrorCode::InvalidPassword, "wrong password")
         }
@@ -176,18 +194,16 @@ fn damaged_seed() -> EpicError {
     )
 }
 
-/// Whether `bytes` are a seed file libwallet can decrypt: JSON with three hex
-/// strings, a 12-byte nonce, a salt of at least 8 bytes (8 in files written
-/// before the seed format recorded its KDF iterations, 16 after) and a
-/// ciphertext longer than its 16-byte tag (`EncryptedWalletSeed` in the
-/// provider). Older libwallet versions index the nonce without checking its
-/// length, so a file that parses but holds the wrong sizes is caught before
-/// it is handed to the provider.
+/// Whether `bytes` are a seed file the provider can decrypt: JSON with three
+/// hex strings, a 12-byte nonce, a salt of at least 8 bytes and a ciphertext
+/// longer than its 16-byte tag (`EncryptedWalletSeed` in the provider). The
+/// provider indexes the nonce without checking its length, so a file that
+/// parses but holds the wrong sizes is caught before it is handed over.
 fn seed_shape_ok(bytes: &[u8]) -> bool {
     let Ok(shape) = serde_json::from_slice::<SeedFileShape>(bytes) else {
         return false;
     };
-    let hex = |s: &str| epic_util::from_hex(s).ok();
+    let hex = |s: &str| epic_wallet_util::epic_util::from_hex(s.to_owned()).ok();
     matches!(
         (hex(&shape.encrypted_seed), hex(&shape.salt), hex(&shape.nonce)),
         (Some(e), Some(s), Some(n)) if e.len() > 16 && s.len() >= 8 && n.len() == 12
@@ -249,37 +265,22 @@ fn change_password_error(
 }
 
 /// Anything in a `wallet_data` without `wallet.seed` that shows an earlier
-/// wallet lived there: the database directory or an LMDB file. Returns the
-/// first such path, relative to `data_dir`.
+/// wallet lived there: the database directory, or stored transactions.
+/// Returns the first such path, relative to `data_dir`.
 fn leftover_wallet_data(data_dir: &Path) -> Option<String> {
     if std::fs::symlink_metadata(data_dir.join(DB_DIR)).is_ok() {
         return Some(DB_DIR.to_owned());
     }
-    fn find_mdb(dir: &Path, depth: u32) -> Option<std::path::PathBuf> {
-        for entry in std::fs::read_dir(dir).ok()?.filter_map(Result::ok) {
-            let path = entry.path();
-            let file_type = entry.file_type().ok()?;
-            if file_type.is_file() && path.extension().is_some_and(|x| x == "mdb") {
-                return Some(path);
-            }
-            if file_type.is_dir() && depth > 0 {
-                if let Some(p) = find_mdb(&path, depth - 1) {
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
-    find_mdb(data_dir, 3).map(|p| {
-        p.strip_prefix(data_dir)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .into_owned()
-    })
+    // An empty directory, or a file of that name, holds no transactions.
+    let stored = std::fs::read_dir(data_dir.join(TX_SAVE_DIR))
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false);
+    stored.then(|| TX_SAVE_DIR.to_owned())
 }
 
-/// Removes the seed file and the database a failed create left in a
-/// directory that held neither when the create started.
+/// Removes the seed file, the database and the directory for stored
+/// transactions that a failed create left in a directory that held no
+/// wallet data when the create started.
 fn remove_failed_create(data_dir: &Path) {
     let seed = data_dir.join(SEED_FILE);
     if std::fs::symlink_metadata(&seed).is_ok() {
@@ -287,10 +288,14 @@ fn remove_failed_create(data_dir: &Path) {
             log::warn!("could not remove the seed of a failed wallet create: {e}");
         }
     }
-    let db = data_dir.join(DB_DIR);
-    if std::fs::symlink_metadata(&db).is_ok() {
-        if let Err(e) = std::fs::remove_dir_all(&db) {
-            log::warn!("could not remove the database of a failed wallet create: {e}");
+    for name in [DB_DIR, TX_SAVE_DIR] {
+        let dir = data_dir.join(name);
+        // Only a directory is the wallet's: a file or a link of that name
+        // was there before and is what made the create fail.
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                log::warn!("could not remove {name} of a failed wallet create: {e}");
+            }
         }
     }
 }
@@ -343,7 +348,7 @@ pub unsafe extern "C" fn epic_wallet_create(
 ) -> EpicFfiResult {
     ffi_guard! {
         let config = WalletConfig::parse(read_str(&config_json, "config_json")?)?;
-        claim_chain_type(config.chain_type);
+        let network = NetworkLease::claim(config.chain_type.clone())?;
         let mnemonic = read_opt_secret(mnemonic, "mnemonic")?;
         let password = read_secret(password, "password")?;
         if let Some(m) = &mnemonic {
@@ -414,7 +419,7 @@ pub unsafe extern "C" fn epic_wallet_create(
 
         let chain_type = config.chain_type;
         let handle = register_session(|h| {
-            WalletSession::new(h, chain_type, wallet, mask, config.node, lease)
+            WalletSession::new(h, chain_type, wallet, mask, config.node, lease, network)
         });
         log::info!("wallet {handle} created");
         to_json(&HandleOut { handle })
@@ -432,7 +437,7 @@ pub unsafe extern "C" fn epic_wallet_open(
 ) -> EpicFfiResult {
     ffi_guard! {
         let config = WalletConfig::parse(read_str(&config_json, "config_json")?)?;
-        claim_chain_type(config.chain_type);
+        let network = NetworkLease::claim(config.chain_type.clone())?;
         let password = read_secret(password, "password")?;
 
         refuse_symlinked_data_dir(&config.wallet_dir)?;
@@ -451,7 +456,7 @@ pub unsafe extern "C" fn epic_wallet_open(
 
         let chain_type = config.chain_type;
         let handle = register_session(|h| {
-            WalletSession::new(h, chain_type, wallet, mask, config.node, lease)
+            WalletSession::new(h, chain_type, wallet, mask, config.node, lease, network)
         });
         log::info!("wallet {handle} opened");
         to_json(&HandleOut { handle })
@@ -511,7 +516,10 @@ pub unsafe extern "C" fn epic_wallet_close_finalizer(token: *mut c_void) {
 // Every pointer argument must be NULL or point to a NUL-terminated string
 // that stays valid and unchanged until the call returns.
 #[no_mangle]
-pub unsafe extern "C" fn epic_wallet_delete(wallet_dir: *const c_char, handle: u64) -> EpicFfiResult {
+pub unsafe extern "C" fn epic_wallet_delete(
+    wallet_dir: *const c_char,
+    handle: u64,
+) -> EpicFfiResult {
     ffi_guard! {
         let wallet_dir = read_str(&wallet_dir, "wallet_dir")?;
         if wallet_dir.trim().is_empty() {
@@ -578,11 +586,13 @@ pub unsafe extern "C" fn epic_wallet_change_password(
         // error below says where the old seed is when that write fails.
         check_seed_file(&session.data_dir)?;
         drop(
-            lc.get_mnemonic(None, old.clone(), None)
+            lc.get_mnemonic(None, old.clone())
                 .map_err(|e| seed_error(e, READ_SEED_FAILED, &session.data_dir))?,
         );
         let backups_before = seed_backups(&session.data_dir);
-        lc.change_password(None, old, new, None)
+        // true: the backup, encrypted with the old password, is removed
+        // once the seed is confirmed to decrypt with the new one.
+        lc.change_password(None, old, new, true)
             .map_err(|e| change_password_error(e, &session.data_dir, &backups_before))?;
         Ok(None)
     }
@@ -604,7 +614,7 @@ pub unsafe extern "C" fn epic_wallet_get_mnemonic(
             let mut w = session.wallet.lock();
             check_seed_file(&session.data_dir)?;
             w.lc_provider()?
-                .get_mnemonic(None, password, None)
+                .get_mnemonic(None, password)
                 .map_err(|e| seed_error(e, READ_SEED_FAILED, &session.data_dir))?
         };
         to_secret_json(&MnemonicOut { mnemonic: &words })
@@ -809,12 +819,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         assert_eq!(leftover_wallet_data(d), None);
-        std::fs::write(d.join("tx_metadata.json"), b"{}").unwrap();
+        std::fs::write(d.join("epic-wallet.log"), b"").unwrap();
         assert_eq!(leftover_wallet_data(d), None);
-        std::fs::create_dir_all(d.join("saved_txs").join("lmdb")).unwrap();
-        std::fs::write(d.join("saved_txs").join("lmdb").join("data.mdb"), b"").unwrap();
-        assert!(leftover_wallet_data(d).unwrap().ends_with("data.mdb"));
-        std::fs::create_dir(d.join(DB_DIR)).unwrap();
+        std::fs::create_dir(d.join(TX_SAVE_DIR)).unwrap();
+        assert_eq!(leftover_wallet_data(d), None);
+        std::fs::write(d.join(TX_SAVE_DIR).join("a.epictx"), b"").unwrap();
+        assert_eq!(leftover_wallet_data(d).as_deref(), Some(TX_SAVE_DIR));
+        std::fs::create_dir_all(d.join(DB_DIR).join("sqlite")).unwrap();
         assert_eq!(leftover_wallet_data(d).as_deref(), Some(DB_DIR));
     }
 }

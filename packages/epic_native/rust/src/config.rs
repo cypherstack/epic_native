@@ -3,14 +3,15 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
-use epic_core::core::{Transaction, TxKernel};
-use epic_core::global::{self, ChainTypes};
-use epic_util::secp::pedersen;
 use epic_wallet_impls::HTTPNodeClient;
-use epic_wallet_libwallet::{Error as LibwalletError, HeaderInfo, NodeClient, NodeVersionInfo};
-use epic_wallet_util::epic_api::{BlockPrintable, Libp2pMessages, Libp2pPeers};
-use epic_wallet_util::epic_p2p::types::PeerInfoDisplayLegacy;
+use epic_wallet_libwallet::{
+    Error as LibwalletError, NodeClient, NodeStatus, NodeVersionInfo, PoolEntry,
+};
+use epic_wallet_util::epic_core::core::{Transaction, TxKernel};
+use epic_wallet_util::epic_core::global::{self, ChainTypes};
+use epic_wallet_util::epic_util::secp::pedersen;
 use serde::Deserialize;
 
 use crate::error::{EpicError, EpicErrorCode, MAX_HEIGHT};
@@ -29,27 +30,57 @@ pub fn chain_type_from_u8(network: u8) -> Result<ChainTypes, EpicError> {
     }
 }
 
-/// Sets the calling thread's chain type, and the process-wide one if none
-/// has been set yet. For entry points that work without a wallet.
+/// The chain type the process is on and how many leases hold it there.
+static NETWORK: LazyLock<Mutex<(ChainTypes, usize)>> =
+    LazyLock::new(|| Mutex::new((ChainTypes::Mainnet, 0)));
+
+fn network() -> MutexGuard<'static, (ChainTypes, usize)> {
+    NETWORK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A claim on the chain type of the process.
 ///
-/// epic_core reads the chain type per thread and falls back to a
-/// process-wide value, panicking when neither is set. The threads
-/// epic-wallet starts on its own only ever see the process-wide value.
-pub(crate) fn enter_chain_type(chain_type: ChainTypes) {
-    global::set_local_chain_type(chain_type);
-    if !global::GLOBAL_CHAIN_TYPE.is_init() {
-        global::set_global_chain_type(chain_type);
+/// epic_core keeps one chain type per process, mainnet until it is set, and
+/// epic-wallet reads it wherever the network matters (address version
+/// bytes, coinbase maturity, kernel rules). Every open wallet holds a lease
+/// for its network, and so does a call that works without a wallet for as
+/// long as it runs. A lease for another network is refused while one is
+/// held, so two networks are never mixed in one process.
+#[derive(Debug)]
+pub(crate) struct NetworkLease(());
+
+impl NetworkLease {
+    pub(crate) fn claim(chain_type: ChainTypes) -> Result<NetworkLease, EpicError> {
+        let mut state = network();
+        if state.1 > 0 && state.0 != chain_type {
+            return Err(EpicError::new(
+                EpicErrorCode::NotSupported,
+                "a wallet of another network is in use: epic-wallet keeps one network per process",
+            ));
+        }
+        global::set_mining_mode(chain_type.clone());
+        state.0 = chain_type;
+        state.1 += 1;
+        Ok(NetworkLease(()))
     }
 }
 
-/// Sets the calling thread's chain type and the process-wide one. Called
-/// when a wallet is created or opened and when a listener starts, so the
-/// threads epic-wallet starts on its own work on that wallet's network. A
-/// process that holds wallets of two networks at once shares the one
-/// process-wide value between them.
-pub(crate) fn claim_chain_type(chain_type: ChainTypes) {
-    global::set_local_chain_type(chain_type);
-    global::set_global_chain_type(chain_type);
+impl Drop for NetworkLease {
+    fn drop(&mut self) {
+        let mut state = network();
+        state.1 = state.1.saturating_sub(1);
+    }
+}
+
+/// For unit tests that need a chain type: waits until no other test holds
+/// one, then claims it. Wallet tests all run on the automated testing chain
+/// and do not need this.
+#[cfg(test)]
+pub(crate) fn test_network(chain_type: ChainTypes) -> (MutexGuard<'static, ()>, NetworkLease) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let lease = NetworkLease::claim(chain_type).expect("no other network is claimed");
+    (guard, lease)
 }
 
 /// `config_json` accepted by `epic_wallet_create` and `epic_wallet_open`.
@@ -193,7 +224,7 @@ impl NodeSettings {
 
     /// Builds an HTTP node client for the one node of these settings.
     pub fn http_client(&self) -> Result<HTTPNodeClient, EpicError> {
-        HTTPNodeClient::new(vec![self.url.clone()], self.api_secret.clone()).map_err(|e| {
+        HTTPNodeClient::new(&self.url, self.api_secret.clone()).map_err(|e| {
             EpicError::new(
                 EpicErrorCode::Node,
                 format!("could not build the node HTTP client: {e}"),
@@ -252,35 +283,31 @@ impl DisabledNodeClient {
 }
 
 impl NodeClient for DisabledNodeClient {
-    fn increase_index(&self) {}
-
-    fn node_url(&self) -> Result<String, LibwalletError> {
-        Ok(self.url.clone())
+    fn node_url(&self) -> &str {
+        &self.url
     }
 
-    fn set_node_url(&mut self, node_url: Vec<String>) {
-        if let Some(url) = node_url.into_iter().next() {
-            self.url = url;
-        }
+    fn set_node_url(&mut self, node_url: &str) {
+        self.url = node_url.to_owned();
     }
 
-    fn set_node_index(&mut self, _index: u8) {}
-
-    fn get_node_index(&self) -> u8 {
-        0
-    }
-
-    fn node_api_secret(&self) -> &Option<String> {
-        &self.api_secret
+    fn node_api_secret(&self) -> Option<String> {
+        self.api_secret.clone()
     }
 
     fn set_node_api_secret(&mut self, node_api_secret: Option<String>) {
         self.api_secret = node_api_secret;
     }
 
-    fn reset_cache(&self) {}
-
     fn post_tx(&self, _tx: &Transaction, _fluff: bool) -> Result<(), LibwalletError> {
+        Self::refused()
+    }
+
+    fn post_tx_tor(&self, _tx: &Transaction, _tor_url: &str) -> Result<(), LibwalletError> {
+        Self::refused()
+    }
+
+    fn get_mempool(&self) -> Result<Vec<PoolEntry>, LibwalletError> {
         Self::refused()
     }
 
@@ -288,20 +315,12 @@ impl NodeClient for DisabledNodeClient {
         None
     }
 
-    fn get_chain_tip(&self) -> Result<(u64, String, u64), LibwalletError> {
-        Self::refused()
-    }
-
-    fn get_header_info(&self, _height: u64) -> Result<HeaderInfo, LibwalletError> {
-        Self::refused()
-    }
-
-    fn get_connected_peer_info(&self) -> Result<Vec<PeerInfoDisplayLegacy>, LibwalletError> {
+    fn get_chain_tip(&self) -> Result<(u64, String), LibwalletError> {
         Self::refused()
     }
 
     fn get_kernel(
-        &self,
+        &mut self,
         _excess: &pedersen::Commitment,
         _min_height: Option<u64>,
         _max_height: Option<u64>,
@@ -311,8 +330,12 @@ impl NodeClient for DisabledNodeClient {
 
     fn get_outputs_from_node(
         &self,
-        _wallet_outputs: &Vec<pedersen::Commitment>,
+        _wallet_outputs: Vec<pedersen::Commitment>,
     ) -> Result<HashMap<pedersen::Commitment, (String, u64, u64)>, LibwalletError> {
+        Self::refused()
+    }
+
+    fn get_node_status(&self) -> Result<NodeStatus, LibwalletError> {
         Self::refused()
     }
 
@@ -341,20 +364,7 @@ impl NodeClient for DisabledNodeClient {
         Self::refused()
     }
 
-    fn get_blocks_by_height(
-        &self,
-        _start_height: u64,
-        _end_height: u64,
-        _threads_number: usize,
-    ) -> Result<Vec<BlockPrintable>, LibwalletError> {
-        Self::refused()
-    }
-
-    fn get_libp2p_peers(&self) -> Result<Libp2pPeers, LibwalletError> {
-        Self::refused()
-    }
-
-    fn get_libp2p_messages(&self) -> Result<Libp2pMessages, LibwalletError> {
+    fn get_onion_addresses(&self) -> Result<Vec<String>, LibwalletError> {
         Self::refused()
     }
 }
@@ -395,27 +405,15 @@ macro_rules! delegate {
 }
 
 impl NodeClient for FfiNodeClient {
-    fn increase_index(&self) {
-        delegate!(self, c => c.increase_index())
-    }
-
-    fn node_url(&self) -> Result<String, LibwalletError> {
+    fn node_url(&self) -> &str {
         delegate!(self, c => c.node_url())
     }
 
-    fn set_node_url(&mut self, node_url: Vec<String>) {
+    fn set_node_url(&mut self, node_url: &str) {
         delegate!(self, c => c.set_node_url(node_url))
     }
 
-    fn set_node_index(&mut self, index: u8) {
-        delegate!(self, c => c.set_node_index(index))
-    }
-
-    fn get_node_index(&self) -> u8 {
-        delegate!(self, c => c.get_node_index())
-    }
-
-    fn node_api_secret(&self) -> &Option<String> {
+    fn node_api_secret(&self) -> Option<String> {
         delegate!(self, c => c.node_api_secret())
     }
 
@@ -423,34 +421,30 @@ impl NodeClient for FfiNodeClient {
         delegate!(self, c => c.set_node_api_secret(node_api_secret))
     }
 
-    fn reset_cache(&self) {
-        delegate!(self, c => c.reset_cache())
-    }
-
     fn post_tx(&self, tx: &Transaction, fluff: bool) -> Result<(), LibwalletError> {
         delegate!(self, c => c.post_tx(tx, fluff))
+    }
+
+    fn post_tx_tor(&self, tx: &Transaction, tor_url: &str) -> Result<(), LibwalletError> {
+        delegate!(self, c => c.post_tx_tor(tx, tor_url))
+    }
+
+    fn get_mempool(&self) -> Result<Vec<PoolEntry>, LibwalletError> {
+        delegate!(self, c => c.get_mempool())
     }
 
     fn get_version_info(&mut self) -> Option<NodeVersionInfo> {
         delegate!(self, c => c.get_version_info())
     }
 
-    fn get_chain_tip(&self) -> Result<(u64, String, u64), LibwalletError> {
-        let (height, hash, difficulty) = delegate!(self, c => c.get_chain_tip())?;
+    fn get_chain_tip(&self) -> Result<(u64, String), LibwalletError> {
+        let (height, hash) = delegate!(self, c => c.get_chain_tip())?;
         check_tip_height(height)?;
-        Ok((height, hash, difficulty))
-    }
-
-    fn get_header_info(&self, height: u64) -> Result<HeaderInfo, LibwalletError> {
-        delegate!(self, c => c.get_header_info(height))
-    }
-
-    fn get_connected_peer_info(&self) -> Result<Vec<PeerInfoDisplayLegacy>, LibwalletError> {
-        delegate!(self, c => c.get_connected_peer_info())
+        Ok((height, hash))
     }
 
     fn get_kernel(
-        &self,
+        &mut self,
         excess: &pedersen::Commitment,
         min_height: Option<u64>,
         max_height: Option<u64>,
@@ -460,9 +454,13 @@ impl NodeClient for FfiNodeClient {
 
     fn get_outputs_from_node(
         &self,
-        wallet_outputs: &Vec<pedersen::Commitment>,
+        wallet_outputs: Vec<pedersen::Commitment>,
     ) -> Result<HashMap<pedersen::Commitment, (String, u64, u64)>, LibwalletError> {
         delegate!(self, c => c.get_outputs_from_node(wallet_outputs))
+    }
+
+    fn get_node_status(&self) -> Result<NodeStatus, LibwalletError> {
+        delegate!(self, c => c.get_node_status())
     }
 
     #[allow(clippy::type_complexity)]
@@ -490,21 +488,8 @@ impl NodeClient for FfiNodeClient {
         delegate!(self, c => c.height_range_to_pmmr_indices(start_height, end_height))
     }
 
-    fn get_blocks_by_height(
-        &self,
-        start_height: u64,
-        end_height: u64,
-        threads_number: usize,
-    ) -> Result<Vec<BlockPrintable>, LibwalletError> {
-        delegate!(self, c => c.get_blocks_by_height(start_height, end_height, threads_number))
-    }
-
-    fn get_libp2p_peers(&self) -> Result<Libp2pPeers, LibwalletError> {
-        delegate!(self, c => c.get_libp2p_peers())
-    }
-
-    fn get_libp2p_messages(&self) -> Result<Libp2pMessages, LibwalletError> {
-        delegate!(self, c => c.get_libp2p_messages())
+    fn get_onion_addresses(&self) -> Result<Vec<String>, LibwalletError> {
+        delegate!(self, c => c.get_onion_addresses())
     }
 }
 
@@ -570,7 +555,7 @@ mod tests {
         // The disabled client answers without a connection and keeps the URL.
         let client = off.node.node_client().unwrap();
         assert!(matches!(client, FfiNodeClient::Disabled(_)));
-        assert_eq!(client.node_url().unwrap(), "http://a");
+        assert_eq!(client.node_url(), "http://a");
         let e: EpicError = client.get_chain_tip().unwrap_err().into();
         assert_eq!(e.code, EpicErrorCode::Node);
         assert_eq!(e.details.unwrap()["reason"], "network_disabled");

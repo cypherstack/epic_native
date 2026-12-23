@@ -33,6 +33,7 @@ const WALLET_BUSY: i32 = EpicErrorCode::WalletBusy as i32;
 const INVALID_ADDRESS: i32 = EpicErrorCode::InvalidAddress as i32;
 const INVALID_MNEMONIC: i32 = EpicErrorCode::InvalidMnemonic as i32;
 const NOT_SUPPORTED: i32 = EpicErrorCode::NotSupported as i32;
+const SLATE: i32 = EpicErrorCode::Slate as i32;
 
 const MAINNET: u8 = 0;
 const FLOONET: u8 = 1;
@@ -139,14 +140,13 @@ fn close(handle: u64) {
     call!(epic_wallet_close(handle)).unwrap();
 }
 
-/// The wallet's Epicbox address, `epicbox://<public key>`.
+/// The public key of the wallet's Epicbox address at index 0.
 fn address(handle: u64) -> String {
-    let v = call!(epic_wallet_get_address(handle)).unwrap();
+    let v = call!(epic_wallet_get_address(handle, 0)).unwrap();
     let key = v["public_key"].as_str().unwrap();
     assert_eq!(key.len(), 52, "{v}");
-    let addr = v["epicbox_address"].as_str().unwrap();
-    assert_eq!(addr, format!("epicbox://{key}"));
-    addr.to_owned()
+    assert_eq!(v["index"], 0);
+    key.to_owned()
 }
 
 fn delete(dir: &str, handle: u64) -> Result<Value, (i32, Value)> {
@@ -198,8 +198,11 @@ fn create_open_address_roundtrip() {
     let dir = path_str(&tmp.path().join("auto"));
 
     let h = create(&dir, AUTOMATED, None).unwrap();
-    let addr = address(h);
-    let key = addr.strip_prefix("epicbox://").unwrap().to_owned();
+    let key = address(h);
+    // Each index has its own address.
+    let v = call!(epic_wallet_get_address(h, 1)).unwrap();
+    assert_eq!(v["index"], 1);
+    assert_ne!(v["public_key"], key.as_str());
 
     let v = call!(epic_wallet_get_mnemonic(h, cs(PASSWORD).as_ptr())).unwrap();
     assert_eq!(
@@ -214,26 +217,42 @@ fn create_open_address_roundtrip() {
     assert_eq!(code_of(call!(epic_wallet_close(h))), INVALID_HANDLE);
 
     let h = open(&dir, AUTOMATED).unwrap();
-    assert_eq!(address(h), addr);
+    assert_eq!(address(h), key);
 
-    // The address validates on its own network, with or without the scheme
-    // and with a relay, and is rejected on mainnet.
-    let expected = json!({"kind": "epicbox", "address": addr, "public_key": key});
-    for form in [addr.clone(), key.clone()] {
+    // The key validates alone, with the scheme and with a server. Without
+    // a server the address names epic-wallet's default one.
+    for form in [key.clone(), format!("epicbox://{key}")] {
         let v = call!(epic_address_validate(cs(&form).as_ptr(), AUTOMATED)).unwrap();
+        let expected = json!({
+            "kind": "epicbox",
+            "address": format!("{key}@epicbox.epiccash.com"),
+            "public_key": key,
+            "domain": "epicbox.epiccash.com",
+            "port": null,
+        });
         assert_eq!(v, expected, "{form}");
     }
-    let with_relay = format!("{addr}@relay.example:8443");
-    let v = call!(epic_address_validate(cs(&with_relay).as_ptr(), AUTOMATED)).unwrap();
-    assert_eq!(v["address"], with_relay.as_str());
+    let with_server = format!("{key}@box.example:8443");
+    let v = call!(epic_address_validate(cs(&with_server).as_ptr(), AUTOMATED)).unwrap();
+    assert_eq!(v["address"], with_server.as_str());
     assert_eq!(v["public_key"], key.as_str());
+    assert_eq!(v["domain"], "box.example");
+    assert_eq!(v["port"], 8443);
     assert_eq!(
-        code_of(call!(epic_address_validate(cs(&addr).as_ptr(), MAINNET))),
+        code_of(call!(epic_address_validate(
+            cs("nonsense").as_ptr(),
+            AUTOMATED
+        ))),
         INVALID_ADDRESS
     );
     assert_eq!(
-        code_of(call!(epic_address_validate(cs(&addr).as_ptr(), 7))),
+        code_of(call!(epic_address_validate(cs(&key).as_ptr(), 7))),
         INVALID_ARGUMENT
+    );
+    // The process is on this wallet's network while it is open.
+    assert_eq!(
+        code_of(call!(epic_address_validate(cs(&key).as_ptr(), MAINNET))),
+        NOT_SUPPORTED
     );
 
     // Password change takes effect for the next open.
@@ -254,30 +273,30 @@ fn create_open_address_roundtrip() {
     close(h);
     assert_eq!(code_of(open(&dir, AUTOMATED)), INVALID_PASSWORD);
     let h = open_with(&dir, AUTOMATED, "new password").unwrap();
-    assert_eq!(address(h), addr);
+    assert_eq!(address(h), key);
+    // The seed backup of the password change is gone.
+    let left: Vec<_> = std::fs::read_dir(tmp.path().join("auto").join("wallet_data"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("wallet.seed"))
+        .collect();
+    assert_eq!(left, ["wallet.seed"]);
     close(h);
 
-    // A fixed mnemonic gives the same wallet on every open, and the same
-    // key on mainnet and on the test networks under each one's own address
-    // version: mainnet addresses start with q, the others with x.
-    let main_dir = path_str(&tmp.path().join("main"));
-    let h = create(&main_dir, MAINNET, Some(MNEMONIC)).unwrap();
-    let main_addr = address(h);
-    assert!(main_addr.starts_with("epicbox://q"), "{main_addr}");
+    // A fixed mnemonic gives the same wallet on every open and in every
+    // directory.
+    let fixed_dir = path_str(&tmp.path().join("fixed"));
+    let h = create(&fixed_dir, AUTOMATED, Some(MNEMONIC)).unwrap();
+    let fixed = address(h);
     let v = call!(epic_wallet_get_mnemonic(h, cs(PASSWORD).as_ptr())).unwrap();
     assert_eq!(v["mnemonic"], MNEMONIC);
     close(h);
-    let h = open(&main_dir, MAINNET).unwrap();
-    assert_eq!(address(h), main_addr);
+    let h = open(&fixed_dir, AUTOMATED).unwrap();
+    assert_eq!(address(h), fixed);
     close(h);
-    let auto_dir = path_str(&tmp.path().join("auto2"));
-    let h = create(&auto_dir, AUTOMATED, Some(MNEMONIC)).unwrap();
-    let auto_addr = address(h);
-    assert!(auto_addr.starts_with("epicbox://x"), "{auto_addr}");
-    close(h);
-    let floo_dir = path_str(&tmp.path().join("floo"));
-    let h = create(&floo_dir, FLOONET, Some(MNEMONIC)).unwrap();
-    assert_eq!(address(h), auto_addr);
+    let again_dir = path_str(&tmp.path().join("fixed2"));
+    let h = create(&again_dir, AUTOMATED, Some(MNEMONIC)).unwrap();
+    assert_eq!(address(h), fixed);
     close(h);
 
     // A bad mnemonic is rejected before anything is written.
@@ -299,7 +318,7 @@ fn funded_wallet_on_test_chain() {
     let chain = tmp.path().join("chain");
     let alice = test_wallet(&chain, &tmp.path().join("alice"), "alice");
     let bob = test_wallet(&chain, &tmp.path().join("bob"), "bob");
-    assert!(address(alice).starts_with("epicbox://x"));
+    assert_ne!(address(alice), address(bob));
 
     let v = call!(epic_test_mine_blocks(alice, 5)).unwrap();
     assert_eq!(v["height"], 5);
@@ -450,7 +469,10 @@ fn wallet_busy_case(use_finalizer: bool) {
     } else {
         close(h);
     }
-    assert_eq!(code_of(call!(epic_wallet_get_address(h))), INVALID_HANDLE);
+    assert_eq!(
+        code_of(call!(epic_wallet_get_address(h, 0))),
+        INVALID_HANDLE
+    );
 
     for d in &aliases {
         let e = open(d, AUTOMATED).unwrap_err();
@@ -490,7 +512,10 @@ fn wallet_busy_case(use_finalizer: bool) {
     assert_eq!(code_of(delete(&dir, other_h)), INVALID_ARGUMENT);
     close(other_h);
     delete(aliases.last().unwrap(), h).unwrap();
-    assert_eq!(code_of(call!(epic_wallet_get_address(h))), INVALID_HANDLE);
+    assert_eq!(
+        code_of(call!(epic_wallet_get_address(h, 0))),
+        INVALID_HANDLE
+    );
     assert!(!canonical.exists());
     assert!(real.exists(), "only wallet_data is removed");
     delete(&dir, 0).unwrap();
@@ -511,49 +536,40 @@ fn wallet_busy_after_close_finalizer() {
     wallet_busy_case(true);
 }
 
+/// Two wallets used from several threads at once keep their own keys.
+/// (Wallets of two networks cannot be open together: see
+/// tests/ffi_network_test.rs.)
 #[test]
-fn mainnet_and_floonet_concurrently() {
+fn two_wallets_on_many_threads() {
     let tmp = tempfile::tempdir().unwrap();
-    let main = create(&path_str(&tmp.path().join("main")), MAINNET, None).unwrap();
-    let test = create(&path_str(&tmp.path().join("test")), FLOONET, None).unwrap();
-    let main_addr = Arc::new(address(main));
-    let test_addr = Arc::new(address(test));
-    assert!(main_addr.starts_with("epicbox://q"));
-    assert!(test_addr.starts_with("epicbox://x"));
+    let one = create(&path_str(&tmp.path().join("one")), AUTOMATED, None).unwrap();
+    let two = create(&path_str(&tmp.path().join("two")), AUTOMATED, None).unwrap();
+    let one_key = Arc::new(address(one));
+    let two_key = Arc::new(address(two));
+    assert_ne!(one_key, two_key);
 
     let workers: Vec<_> = (0..4)
         .map(|worker| {
-            let main_addr = main_addr.clone();
-            let test_addr = test_addr.clone();
+            let one_key = one_key.clone();
+            let two_key = two_key.clone();
             thread::spawn(move || {
                 for i in 0..200 {
                     // Alternate the order so threads interleave both wallets.
                     let (first, second) = if (i + worker) % 2 == 0 {
-                        (main, test)
+                        (one, two)
                     } else {
-                        (test, main)
+                        (two, one)
                     };
                     for h in [first, second] {
-                        let a = address(h);
-                        if h == main {
-                            assert_eq!(&a, main_addr.as_str());
+                        let key = address(h);
+                        if h == one {
+                            assert_eq!(&key, one_key.as_str());
                         } else {
-                            assert_eq!(&a, test_addr.as_str());
+                            assert_eq!(&key, two_key.as_str());
                         }
                     }
-                    // Stateless calls on the same threads must not leak a
-                    // chain type into the wallet calls above.
-                    let net = if i % 2 == 0 { MAINNET } else { FLOONET };
-                    let probe = if net == MAINNET {
-                        &main_addr
-                    } else {
-                        &test_addr
-                    };
-                    call!(epic_address_validate(cs(probe).as_ptr(), net)).unwrap();
-                    assert_eq!(
-                        code_of(call!(epic_address_validate(cs(probe).as_ptr(), net ^ 1))),
-                        INVALID_ADDRESS
-                    );
+                    let probe = if i % 2 == 0 { &one_key } else { &two_key };
+                    call!(epic_address_validate(cs(probe).as_ptr(), AUTOMATED)).unwrap();
                 }
             })
         })
@@ -561,8 +577,8 @@ fn mainnet_and_floonet_concurrently() {
     for w in workers {
         w.join().unwrap();
     }
-    close(main);
-    close(test);
+    close(one);
+    close(two);
 }
 
 #[test]
@@ -827,7 +843,10 @@ fn delete_closes_a_handle_whose_data_is_gone() {
     let h = create(&dir, AUTOMATED, None).unwrap();
     std::fs::remove_dir_all(tmp.path().join("w").join("wallet_data")).unwrap();
     delete(&dir, h).unwrap();
-    assert_eq!(code_of(call!(epic_wallet_get_address(h))), INVALID_HANDLE);
+    assert_eq!(
+        code_of(call!(epic_wallet_get_address(h, 0))),
+        INVALID_HANDLE
+    );
     close(create(&dir, AUTOMATED, None).unwrap());
 
     // A handle whose data still exists is not closed by deleting some other,
@@ -941,7 +960,10 @@ fn delete_with_a_held_handle_keeps_the_handle() {
     // removes the data.
     drop(retained);
     delete(&dir, h).unwrap();
-    assert_eq!(code_of(call!(epic_wallet_get_address(h))), INVALID_HANDLE);
+    assert_eq!(
+        code_of(call!(epic_wallet_get_address(h, 0))),
+        INVALID_HANDLE
+    );
     assert!(!tmp.path().join("w").join("wallet_data").exists());
 }
 
@@ -960,10 +982,13 @@ fn error_paths() {
     assert_eq!(e.1["message"], "epic_test_panic");
 
     for h in [0u64, 12345] {
-        assert_eq!(code_of(call!(epic_wallet_get_address(h))), INVALID_HANDLE);
+        assert_eq!(
+            code_of(call!(epic_wallet_get_address(h, 0))),
+            INVALID_HANDLE
+        );
         assert_eq!(code_of(call!(epic_wallet_scan(h, 1, 1))), INVALID_HANDLE);
         assert_eq!(
-            code_of(call!(epic_listener_start(h, ptr::null(), 0))),
+            code_of(call!(epic_listener_start(h, ptr::null(), 0, false))),
             INVALID_HANDLE
         );
         assert_eq!(
@@ -1085,12 +1110,14 @@ fn error_paths() {
             "kind": "http",
             "address": "https://wallet.example.com",
             "public_key": null,
+            "domain": null,
+            "port": null,
         })
     );
     assert_eq!(
         code_of(call!(epic_address_validate(
             cs("epicbox://nope").as_ptr(),
-            MAINNET
+            AUTOMATED
         ))),
         INVALID_ADDRESS
     );
@@ -1210,19 +1237,24 @@ fn network_disabled_opens_no_connection() {
     );
     network_off(call!(epic_tx_init_send(h, send.as_ptr())), "init send");
     network_off(call!(epic_tx_send(h, send_to.as_ptr())), "send");
-    network_off(call!(epic_tx_receive(h, some.as_ptr())), "receive");
+    // A receive asks the node nothing, so it is not refused for the network
+    // setting: this one fails on its slate.
+    assert_eq!(code_of(call!(epic_tx_receive(h, some.as_ptr()))), SLATE);
     network_off(call!(epic_tx_finalize(h, some.as_ptr())), "finalize");
     network_off(call!(epic_tx_cancel(h, 0, ptr::null())), "cancel");
-    network_off(call!(epic_listener_start(h, ptr::null(), 0)), "listener");
+    network_off(
+        call!(epic_listener_start(h, ptr::null(), 0, false)),
+        "listener",
+    );
 
     // What needs no node still works.
     let b = call!(epic_wallet_get_balance(h, false, 1)).unwrap();
     assert_eq!(b["refreshed_from_node"], false);
     assert_eq!(call!(epic_txs_get(h, false)).unwrap()["txs"], json!([]));
-    assert!(address(h).starts_with("epicbox://"));
+    assert_eq!(address(h).len(), 52);
     assert_eq!(
-        call!(epic_listener_current()).unwrap(),
-        json!({"listener_id": null, "handle": null})
+        call!(epic_listener_current(h)).unwrap(),
+        json!({"listener_id": null, "handle": null, "address": null})
     );
     // The URL is still checked while the network is off.
     assert_eq!(
