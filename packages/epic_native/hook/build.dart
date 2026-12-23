@@ -83,27 +83,14 @@ RustBuilder? cargoBuilder(BuildInput input) {
     if (config.targetOS == OS.macOS || config.targetOS == OS.iOS)
       'CARGO_PROFILE_RELEASE_STRIP': 'none',
     // The deployment floors. Without them rustc links for iOS 10 while
-    // Xcode's clang compiles the C code (secp256k1-zkp, lmdb) for the SDK's
-    // own version, and the iOS 10 runtime lacks ___chkstk_darwin.
+    // Xcode's clang compiles the C and C++ code (secp256k1-zkp, RandomX,
+    // ProgPoW, lmdb) for the SDK's own version, and the iOS 10 runtime
+    // lacks ___chkstk_darwin.
     if (config.targetOS == OS.macOS)
       'MACOSX_DEPLOYMENT_TARGET': '${config.macOS.targetVersion}.0',
     if (config.targetOS == OS.iOS)
       'IPHONEOS_DEPLOYMENT_TARGET': '${config.iOS.targetVersion}.0',
-    // LMDB (built by the cc crate, which reads CFLAGS_<target>) uses
-    // semaphores on macOS by default, and the App Sandbox denies them
-    // (EPERM from mdb_env_open). Keep the lock in lock.mdb with pthread
-    // mutexes instead; Apple has no robust mutexes, so turn those off. The
-    // flags match flutter_libepic's build. iOS gets none, as there: the lmdb
-    // fork compiles its own source for iOS, which picks the lock itself and
-    // rejects a second choice.
-    if (config.targetOS == OS.macOS)
-      'CFLAGS_$variable': '-DMDB_USE_POSIX_MUTEX=1 -DMDB_USE_ROBUST=0',
-    // The libp2p crates compile protobuf definitions with prost-build,
-    // which prefers the protoc it bundles. Its macOS one is an x86_64
-    // binary, so an Apple Silicon host without Rosetta cannot run it. Use
-    // an installed protoc where there is one.
-    'PROTOC': ?_protocOnPath(),
-    // Link the C++ runtime statically on Android, as flutter_libepic does,
+    // Link the C++ runtime statically on Android, as flutter_libepiccash does,
     // so the library needs no libc++_shared.so beside it.
     if (config.targetOS == OS.android)
       'CXXSTDLIB_$variable': 'static:-bundle=c++',
@@ -142,18 +129,6 @@ RustBuilder? cargoBuilder(BuildInput input) {
   );
 }
 
-/// The absolute path of a `protoc` on PATH, or null when there is none.
-String? _protocOnPath() {
-  final name = Platform.isWindows ? 'protoc.exe' : 'protoc';
-  final separator = Platform.isWindows ? ';' : ':';
-  for (final dir in (Platform.environment['PATH'] ?? '').split(separator)) {
-    if (dir.isEmpty) continue;
-    final file = File('$dir${Platform.pathSeparator}$name');
-    if (file.existsSync()) return file.absolute.path;
-  }
-  return null;
-}
-
 /// The cargo target triple for the asset being built.
 String _rustTarget(CodeConfig config) =>
     switch ((config.targetOS, config.targetArchitecture)) {
@@ -179,18 +154,15 @@ String _rustTarget(CodeConfig config) =>
 
 /// A boolean user-define: absent means [absent]; YAML booleans and the
 /// strings `true` and `false` are accepted.
-bool _boolUserDefine(
-  String key,
-  Object? value, {
-  bool absent = false,
-}) => switch (value) {
-  null => absent,
-  false || 'false' => false,
-  true || 'true' => true,
-  _ => throw ArgumentError(
-    'epic_native: user-define "$key" must be true or false, not "$value".',
-  ),
-};
+bool _boolUserDefine(String key, Object? value, {bool absent = false}) =>
+    switch (value) {
+      null => absent,
+      false || 'false' => false,
+      true || 'true' => true,
+      _ => throw ArgumentError(
+        'epic_native: user-define "$key" must be true or false, not "$value".',
+      ),
+    };
 
 /// Merge Cargo's dep-info with the manifest, lock file and crate sources.
 Set<Uri> cargoDependencies(Uri workspace, Iterable<Uri> dependencies) {

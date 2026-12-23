@@ -8,13 +8,12 @@
 //   dart tool/ci.dart --dnix-symbols <file or directory> ...
 //
 // Stages, in order:
-//   rust-dups        cargo tree -d shows no duplicated epic or secp crates beyond
-//                    the two secp256k1 versions epic-wallet's swap code needs
+//   rust-dups        cargo tree -d shows no duplicated epic or secp crates
 //   rust-fmt         cargo fmt --check
 //   rust-clippy      clippy with and without test-utils, -D warnings
 //   rust-test        cargo test --features test-utils (includes the C11/C++11
 //                    header test and the end-to-end chain tests)
-//   rust-release     host release build; nm: 32 epic_ symbols, 0 epic_test_
+//   rust-release     host release build; nm: 30 epic_ symbols, 0 epic_test_
 //   android          release builds for aarch64, armv7 and x86_64 Android with
 //                    NDK 28.2 through cargo-ndk; nm on each
 //   bindings         tool/regen_bindings.dart --check (header and ffigen output
@@ -23,7 +22,10 @@
 //                    lib, test, hook and tool of packages/epic_native
 //   dart-format      dart format --set-exit-if-changed on the Dart sources
 //   dart-test        dart test in packages/epic (pure Dart) and
-//                    packages/epic_native (test_utils on)
+//                    packages/epic_native (test_utils on), then
+//                    test/legacy_wallet_test.dart in a process of its own,
+//                    where each fixture opens on the network it was written
+//                    for
 //   web-smoke        packages/epic/lib imports no dart:ffi, dart:io or
 //                    dart:isolate and no package but epic; then dart compile
 //                    js of packages/epic/tool/web_smoke.dart (which fails on
@@ -42,7 +44,7 @@ import 'dart:io';
 
 const _ndkVersion = '28.2.13676358';
 const _ndkHome = '/home/user/Android/Sdk/ndk/$_ndkVersion';
-const _standardSymbolCount = 32;
+const _standardSymbolCount = 30;
 
 const _androidTargets = {
   'aarch64-linux-android': 'arm64-v8a',
@@ -55,8 +57,7 @@ String get rust => '$root/packages/epic_native/rust';
 String get epic => '$root/packages/epic';
 String get epicNative => '$root/packages/epic_native';
 String get example => '$root/packages/epic_native/example';
-String get consumerPackage =>
-    '$root/packages/epic_native/test_consumer';
+String get consumerPackage => '$root/packages/epic_native/test_consumer';
 
 final List<String> _failures = [];
 final List<String> _passed = [];
@@ -132,18 +133,6 @@ Future<void> main(List<String> args) async {
 
 // ---------------------------------------------------------------- stages
 
-// epic_wallet_libwallet's atomic swap code links Bitcoin's secp256k1 twice:
-// 0.19 through epic-bch and 0.20 through epic-web3. Neither is the curve
-// library the wallet signs EPIC transactions with (epic_secp256k1zkp), and
-// flutter_libepic links the same two. Anything else that is duplicated and
-// matches still fails the stage.
-const _knownDuplicates = {
-  'secp256k1 v0.19.0',
-  'secp256k1 v0.20.3',
-  'secp256k1-sys v0.3.0',
-  'secp256k1-sys v0.4.2',
-};
-
 Future<void> rustDups() async {
   final out = await _capture('cargo', [
     'tree',
@@ -156,14 +145,11 @@ Future<void> rustDups() async {
       .where((l) => RegExp(r'^[A-Za-z0-9_-]+ v').hasMatch(l))
       .where((l) => RegExp('epic|secp', caseSensitive: false).hasMatch(l))
       .map((l) => l.split(' ').take(2).join(' '))
-      .toSet()
-      .difference(_knownDuplicates);
+      .toSet();
   if (roots.isNotEmpty) {
     throw _GateFailure('duplicated crates: ${roots.join(', ')}');
   }
-  stdout.writeln(
-    'no duplicated epic or secp crates but the known secp256k1 pair',
-  );
+  stdout.writeln('no duplicated epic or secp crates');
 }
 
 Future<void> rustFmt() =>
@@ -272,6 +258,15 @@ Future<void> dartFormat() => _run('dart', [
 Future<void> dartTest() async {
   await _run('dart', ['test'], epic);
   await _run('dart', ['test'], epicNative);
+  // A process holds wallets of one network at a time, and every test file
+  // of a package runs in one process. Alone, the fixtures open as the
+  // mainnet and user testing wallets they are.
+  await _run(
+    'dart',
+    ['test', 'test/legacy_wallet_test.dart'],
+    epicNative,
+    environment: {'EPIC_FIXTURE_NETWORKS': '1'},
+  );
 }
 
 // The URIs in [source]'s import and export directives that
@@ -282,9 +277,7 @@ Future<void> dartTest() async {
 List<String> _forbiddenUris(String source) {
   final directive = RegExp(r'^\s*(?:import|export)\b([^;]*);', multiLine: true);
   final quoted = RegExp(r"""(['"])(.*?)\1""");
-  final forbidden = RegExp(
-    r'^(?:dart:(?:ffi|io|isolate)|package:(?!epic/))',
-  );
+  final forbidden = RegExp(r'^(?:dart:(?:ffi|io|isolate)|package:(?!epic/))');
   return [
     for (final d in directive.allMatches(source))
       for (final q in quoted.allMatches(d[1]!))
@@ -326,13 +319,17 @@ Future<void> webSmoke() async {
   if (offenders.isNotEmpty) {
     throw _GateFailure('native or foreign imports in epic: $offenders');
   }
-  stdout.writeln(
-    'packages/epic/lib: no dart:ffi, dart:io, dart:isolate',
-  );
+  stdout.writeln('packages/epic/lib: no dart:ffi, dart:io, dart:isolate');
   final out = await Directory.systemTemp.createTemp('epic_web_smoke_');
   try {
     final js = '${out.path}/web_smoke.js';
-    await _run('dart', ['compile', 'js', '-o', js, 'tool/web_smoke.dart'], epic);
+    await _run('dart', [
+      'compile',
+      'js',
+      '-o',
+      js,
+      'tool/web_smoke.dart',
+    ], epic);
     final node = await Process.run('which', ['node']);
     if (node.exitCode != 0) {
       stdout.writeln('node not found; compiled only');
@@ -378,9 +375,7 @@ Future<void> _dnixSymbols(Iterable<String> paths) async {
     ) as Map<String, Object?>;
     final files = lock['files'] as Map<String, Object?>;
     if (files.isEmpty) throw _GateFailure('no libraries in dnix.lock');
-    paths = files.keys.map(
-      (key) => '$epicNative/.dart_tool/dnix/$key',
-    );
+    paths = files.keys.map((key) => '$epicNative/.dart_tool/dnix/$key');
   }
   for (final path in paths) {
     final dir = Directory(path);
