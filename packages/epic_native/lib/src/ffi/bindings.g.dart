@@ -205,9 +205,15 @@ external EpicFfiResult epic_tx_receive(
 ///
 /// Over HTTP the call waits for the other wallet: the slate goes out, its
 /// answer is checked, finalized and posted, and the slate returned is the
-/// finalized one. To an Epicbox address the call posts the slate, locks its
-/// inputs and returns the slate as it was posted; the other wallet's answer
-/// arrives at this wallet's listener, which finalizes and posts it.
+/// finalized one. Once the other wallet has answered, the wallet holds the
+/// transaction and its inputs are locked: an error from then on carries
+/// `{"slate_id"}` in its details, and a node that did not take the
+/// transaction is a Node error of that kind. Cancel the transaction to
+/// release its inputs.
+///
+/// To an Epicbox address the call posts the slate, locks its inputs and
+/// returns the slate as it was posted; the other wallet's answer arrives at
+/// this wallet's listener, which finalizes and posts it.
 @ffi.Native<EpicFfiResult Function(ffi.Uint64, ffi.Pointer<ffi.Char>)>()
 external EpicFfiResult epic_tx_send(
   int handle,

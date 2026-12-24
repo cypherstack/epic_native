@@ -34,6 +34,7 @@ const SLATE: i32 = EpicErrorCode::Slate as i32;
 const TRANSACTION: i32 = EpicErrorCode::Transaction as i32;
 const NOT_FOUND: i32 = EpicErrorCode::NotFound as i32;
 const HTTP: i32 = EpicErrorCode::Http as i32;
+const NODE: i32 = EpicErrorCode::Node as i32;
 const INVALID_ADDRESS: i32 = EpicErrorCode::InvalidAddress as i32;
 const WALLET_BUSY: i32 = EpicErrorCode::WalletBusy as i32;
 
@@ -493,8 +494,24 @@ enum Peer {
     Receives,
     /// Answers the request with an error result.
     Refuses,
+    /// Receives, and answers with a signature that does not verify.
+    BadSignature,
     /// Answers every request with HTTP 500.
     Broken,
+}
+
+/// Changes the last digit of the partial signature a received slate holds.
+fn spoil_signature(slate: &mut Value) {
+    let mut spoiled = 0;
+    for p in slate["participant_data"].as_array_mut().unwrap() {
+        if let Some(sig) = p["part_sig"].as_str() {
+            let (head, last) = sig.split_at(sig.len() - 1);
+            let last = if last == "0" { "1" } else { "0" };
+            p["part_sig"] = Value::String(format!("{head}{last}"));
+            spoiled += 1;
+        }
+    }
+    assert_eq!(spoiled, 1, "{slate}");
 }
 
 /// The foreign API of a listening wallet, played for `handle`'s wallet.
@@ -525,7 +542,12 @@ fn wallet_peer(handle: u64, peer: Peer) -> (String, Arc<Mutex<Vec<String>>>) {
                 json!({"Err": {"GenericError": "not today"}})
             } else {
                 match epic_ffi::test_support::foreign_api_call(handle, &method, &req["params"]) {
-                    Ok(v) => json!({"Ok": v}),
+                    Ok(mut v) => {
+                        if peer == Peer::BadSignature && method == "receive_tx" {
+                            spoil_signature(&mut v);
+                        }
+                        json!({"Ok": v})
+                    }
                     Err(e) => json!({"Err": {"GenericError": e}}),
                 }
             };
@@ -625,6 +647,57 @@ fn a_failed_http_send_locks_nothing() {
         );
     }
     assert_eq!(txs(bob, false)["txs"], json!([]));
+
+    close(alice);
+    close(bob);
+}
+
+/// Once the other wallet has answered, epic-wallet locks the inputs, and a
+/// send that fails from then on is in this wallet: an answer that does not
+/// verify, or a node that does not take the transaction. The error names
+/// the slate, so the caller can cancel the send.
+#[test]
+fn an_http_send_that_fails_after_the_answer_names_its_slate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_and_bob(tmp.path(), 5);
+    let spendable = u(&balance(alice, true)["amount_currently_spendable"]);
+
+    for (peer, refuse_post, code, text) in [
+        (Peer::BadSignature, false, None, ""),
+        (Peer::Receives, true, Some(NODE), "not posted"),
+    ] {
+        let (url, asked) = wallet_peer(bob, peer);
+        if refuse_post {
+            assert!(refuse_next_post(alice));
+        }
+        let e = send(
+            alice,
+            json!({"amount": EPIC, "min_confirms": 1, "address": url}),
+        )
+        .unwrap_err();
+        if let Some(code) = code {
+            assert_eq!(e.0, code, "{}", e.1);
+        }
+        assert!(s(&e.1["message"]).contains(text), "{}", e.1);
+        assert_eq!(*asked.lock().unwrap(), ["check_version", "receive_tx"]);
+        let id = s(&e.1["details"]["slate_id"]).to_owned();
+
+        // Nothing reached the chain, and the wallet holds the send.
+        assert_eq!(
+            call!(epic_wallet_get_chain_height(alice)).unwrap()["height"],
+            5
+        );
+        let a = entry(&txs(alice, true), &id);
+        assert_eq!(a["confirmed"], false);
+        assert_eq!(u(&balance(alice, false)["amount_locked"]), REWARD);
+        assert_eq!(entry(&txs(bob, false), &id)["type"], "TxReceived");
+
+        // Cancelling gives the input back.
+        cancel(alice, -1, Some(&id)).unwrap();
+        let b = balance(alice, false);
+        assert_eq!(u(&b["amount_locked"]), 0, "{b}");
+        assert_eq!(u(&b["amount_currently_spendable"]), spendable, "{b}");
+    }
 
     close(alice);
     close(bob);

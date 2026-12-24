@@ -199,6 +199,14 @@ abstract interface class EpicWalletApi {
   /// Throws [EpicInvalidAddressException] for an address of neither kind
   /// and [EpicHttpException] when the other wallet or the Epicbox server
   /// cannot be reached or refuses the slate; nothing is locked then.
+  ///
+  /// A send to a URL can also fail after the other wallet has answered,
+  /// when the wallet has recorded the transaction and locked its inputs:
+  /// with [EpicNodeException] when the node does not take the finalized
+  /// transaction, or with another [EpicException] when the answer does not
+  /// verify. Such an exception has a `slateId`, and the send stays in the
+  /// wallet, unconfirmed, until [cancelTransaction] is called with that
+  /// id.
   Future<EpicSlate> send(
     EpicSendArgs args, {
     required String address,

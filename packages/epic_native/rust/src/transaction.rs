@@ -4,17 +4,19 @@
 //!
 //! Each entry point makes the libwallet calls flutter_libepiccash made for
 //! the same step, in the same order, so a wallet behaves the same on either
-//! plugin. Two things differ. The send over HTTP goes through epic-wallet's
-//! Owner API as it did there, but is told that the node is synced: the
-//! plugin passed false, on which epic-wallet refuses every HTTP send with
-//! "Node not synchronized". The send to an Epicbox address posts the slate
-//! over this crate's own connection (`epicbox::send_slate`) in place of
-//! epic-wallet's sender, which leaves a thread and a connection behind for
-//! each send.
+//! plugin. Two things differ. The send over HTTP makes the calls of
+//! epic-wallet's Owner API, through which the plugin sent, but tells
+//! epic-wallet's sender that the node is synced: the plugin passed false, on
+//! which epic-wallet refuses every HTTP send with "Node not synchronized".
+//! It makes them one at a time (`send_http`), so that a failure after the
+//! wallet recorded the transaction names the slate. The send to an Epicbox
+//! address posts the slate over this crate's own connection
+//! (`epicbox::send_slate`) in place of epic-wallet's sender, which leaves a
+//! thread and a connection behind for each send.
 //!
 //! Locking: libwallet's `&mut WalletBackend` functions run with the wallet
 //! mutex held (`with_backend`). Functions that take the wallet `Arc`
-//! (`retrieve_txs`, `cancel_tx`, the Owner API) lock it themselves, and
+//! (`retrieve_txs`, `cancel_tx`) lock it themselves, and
 //! posting a transaction runs with it released: the test chain mines a
 //! posted transaction at once and locks the posting wallet to pay it the
 //! coinbase.
@@ -22,13 +24,13 @@
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicBool;
-use std::sync::{mpsc, Arc, PoisonError};
+use std::sync::{Arc, PoisonError};
 
-use epic_wallet_api::Owner;
+use epic_wallet_impls::create_sender;
 use epic_wallet_libwallet::api_impl::{foreign, owner};
 use epic_wallet_libwallet::{
-    Address, EpicboxAddress, Error as LibwalletError, InitTxArgs, InitTxSendArgs, NodeClient,
-    Slate, SlateVersion, TxLogEntry, TxLogEntryType, VersionedSlate, WalletBackend,
+    Address, EpicboxAddress, Error as LibwalletError, InitTxArgs, NodeClient, Slate, SlateVersion,
+    TxLogEntry, TxLogEntryType, VersionedSlate, WalletBackend,
 };
 use epic_wallet_util::epic_keychain::ExtKeychain;
 use epic_wallet_util::epic_util::secp::key::SecretKey;
@@ -45,11 +47,9 @@ use crate::error::{
     caught_panic, json_u64, read_opt_nonempty, read_str, to_json, EpicError, EpicErrorCode,
     EpicFfiResult,
 };
-use crate::handle::{get_session, WalletLc, WalletSession};
+use crate::handle::{get_session, WalletSession};
 
 type Backend = dyn WalletBackend<'static, FfiNodeClient, ExtKeychain> + 'static;
-
-type OwnerApi = Owner<WalletLc, FfiNodeClient, ExtKeychain>;
 
 /// libwallet's default when the caller gives no `min_confirms`.
 const DEFAULT_MIN_CONFIRMS: u64 = 10;
@@ -92,18 +92,6 @@ fn with_backend<T>(
     let mut w = session.wallet.lock();
     let backend = w.lc_provider()?.wallet_inst()?;
     f(&mut **backend, mask.as_ref())
-}
-
-/// epic-wallet's Owner API over the session's wallet, for the send over
-/// HTTP. It is given a status channel so that it does not start a logging
-/// thread of its own; nothing reads the channel, and libwallet ignores a
-/// status message it cannot send. The flag says the node is synced, without
-/// which epic-wallet's HTTP sender refuses to send.
-fn owner_api(session: &WalletSession) -> (OwnerApi, Arc<AtomicBool>) {
-    let (status, _) = mpsc::channel();
-    let node_synced = Arc::new(AtomicBool::new(true));
-    let api = Owner::new(session.wallet.clone(), Some(status), node_synced.clone());
-    (api, node_synced)
 }
 
 fn parse_args<T: DeserializeOwned>(ptr: *const c_char, name: &str) -> Result<T, EpicError> {
@@ -454,7 +442,7 @@ impl SendArgs {
 
     /// flutter_libepiccash stored the note it was given even when it was
     /// empty, so an empty message stays one.
-    fn init_tx_args(&self, send_args: Option<InitTxSendArgs>) -> InitTxArgs {
+    fn init_tx_args(&self) -> InitTxArgs {
         InitTxArgs {
             src_acct_name: Some(ACCOUNT.to_owned()),
             amount: self.amount,
@@ -463,10 +451,59 @@ impl SendArgs {
             num_change_outputs: NUM_CHANGE_OUTPUTS,
             selection_strategy_is_use_all: self.selection_strategy_is_all.unwrap_or(false),
             message: self.message.clone(),
-            send_args,
             ..Default::default()
         }
     }
+}
+
+/// The send over HTTP, in the order of epic-wallet's `Owner::init_send_tx`
+/// with send arguments: the slate goes to the other wallet, and its answer
+/// locks the inputs, is finalized and is posted. Returns the finalized
+/// slate.
+///
+/// Nothing is locked or logged until the other wallet has answered. From
+/// the lock on the wallet holds the transaction, and an error names its
+/// slate; that includes a node that does not take the transaction.
+fn send_http(session: &WalletSession, args: &SendArgs, address: &str) -> Result<Slate, EpicError> {
+    let slate = with_backend(session, |w, mask| {
+        Ok(owner::init_send_tx(w, mask, args.init_tx_args(), false)?)
+    })?;
+    // The flag says the node is synced, without which epic-wallet's sender
+    // refuses to send.
+    let sender =
+        create_sender("http", address, Arc::new(AtomicBool::new(true))).map_err(send_error)?;
+    let answer = match catch_unwind(AssertUnwindSafe(|| sender.send_tx(&slate))) {
+        Ok(result) => result.map_err(send_error)?,
+        // epic-wallet's HTTP sender unwraps what it reads from the other
+        // wallet, so an answer that is not the JSON-RPC it expects ends
+        // here.
+        Err(payload) => {
+            return Err(EpicError::new(
+                EpicErrorCode::Http,
+                format!(
+                    "the other wallet's answer could not be read ({})",
+                    caught_panic(payload).message
+                ),
+            ))
+        }
+    };
+    let finalized = with_backend(session, |w, mask| {
+        owner::tx_lock_outputs(w, mask, &answer, 0, Some(address.to_owned()))?;
+        Ok(owner::finalize_tx(w, mask, &answer)?)
+    })
+    .map_err(|e| with_slate_id(e, &slate.id))?;
+    session
+        .node_client()
+        .and_then(|c| Ok(c.post_tx(&finalized.tx, true)?))
+        .map_err(|mut e| {
+            log::warn!("slate {}: posting failed: {}", finalized.id, e.message);
+            e.message = format!(
+                "the transaction was finalized but not posted: {}",
+                e.message
+            );
+            with_slate_id(e, &finalized.id)
+        })?;
+    Ok(finalized)
 }
 
 /// Builds the first slate of a send and locks its inputs. `args_json` is
@@ -484,7 +521,7 @@ pub unsafe extern "C" fn epic_tx_init_send(handle: u64, args_json: *const c_char
         let args: SendArgs = parse_args(args_json, "args_json")?;
         args.check()?;
         let slate = with_backend(&session, |w, mask| {
-            let slate = owner::init_send_tx(w, mask, args.init_tx_args(None), false)?;
+            let slate = owner::init_send_tx(w, mask, args.init_tx_args(), false)?;
             owner::tx_lock_outputs(w, mask, &slate, 0, None)
                 .map_err(|e| with_slate_id(e.into(), &slate.id))?;
             Ok(slate)
@@ -502,9 +539,15 @@ pub unsafe extern "C" fn epic_tx_init_send(handle: u64, args_json: *const c_char
 ///
 /// Over HTTP the call waits for the other wallet: the slate goes out, its
 /// answer is checked, finalized and posted, and the slate returned is the
-/// finalized one. To an Epicbox address the call posts the slate, locks its
-/// inputs and returns the slate as it was posted; the other wallet's answer
-/// arrives at this wallet's listener, which finalizes and posts it.
+/// finalized one. Once the other wallet has answered, the wallet holds the
+/// transaction and its inputs are locked: an error from then on carries
+/// `{"slate_id"}` in its details, and a node that did not take the
+/// transaction is a Node error of that kind. Cancel the transaction to
+/// release its inputs.
+///
+/// To an Epicbox address the call posts the slate, locks its inputs and
+/// returns the slate as it was posted; the other wallet's answer arrives at
+/// this wallet's listener, which finalizes and posts it.
 // # Safety
 // Every pointer argument must be NULL or point to a NUL-terminated string
 // that stays valid and unchanged until the call returns.
@@ -523,41 +566,14 @@ pub unsafe extern "C" fn epic_tx_send(handle: u64, args_json: *const c_char) -> 
             .ok_or_else(|| EpicError::invalid_argument("address is required"))?;
 
         if parse_address(address)?.kind == "http" {
-            let send_args = InitTxSendArgs {
-                method: "http".to_owned(),
-                dest: address.to_owned(),
-                finalize: true,
-                post_tx: true,
-                fluff: true,
-            };
-            let mask = session.mask();
-            let (api, node_synced) = owner_api(&session);
-            let sent = catch_unwind(AssertUnwindSafe(|| {
-                api.init_send_tx(mask.as_ref(), args.init_tx_args(Some(send_args)), node_synced)
-            }));
-            let slate = match sent {
-                Ok(result) => result.map_err(send_error)?,
-                // epic-wallet's HTTP sender unwraps what it reads from the
-                // other wallet, so an answer that is not the JSON-RPC it
-                // expects ends here. That is before the wallet locks
-                // anything.
-                Err(payload) => {
-                    return Err(EpicError::new(
-                        EpicErrorCode::Http,
-                        format!(
-                            "the other wallet's answer could not be read ({})",
-                            caught_panic(payload).message
-                        ),
-                    ))
-                }
-            };
+            let slate = send_http(&session, &args, address)?;
             return to_json(&slate_out(&slate).map_err(|e| with_slate_id(e, &slate.id))?);
         }
 
         let to = EpicboxAddress::from_str(address)?;
         let server = args.epicbox_server()?;
         let slate = with_backend(&session, |w, mask| {
-            Ok(owner::init_send_tx(w, mask, args.init_tx_args(None), false)?)
+            Ok(owner::init_send_tx(w, mask, args.init_tx_args(), false)?)
         })?;
         // epic-wallet posts the slate as version 2 and goes on with what
         // that version holds.
@@ -669,7 +685,7 @@ mod tests {
     fn send_args_defaults_and_checks() {
         let args: SendArgs = serde_json::from_str(r#"{"amount": 5}"#).unwrap();
         assert!(args.check().is_ok());
-        let tx = args.init_tx_args(None);
+        let tx = args.init_tx_args();
         assert_eq!(tx.amount, 5);
         assert_eq!(tx.minimum_confirmations, DEFAULT_MIN_CONFIRMS);
         assert_eq!(tx.max_outputs, 500);
@@ -688,7 +704,7 @@ mod tests {
         )
         .unwrap();
         assert!(args.check().is_ok());
-        assert_eq!(args.init_tx_args(None).message.as_deref(), Some(""));
+        assert_eq!(args.init_tx_args().message.as_deref(), Some(""));
         assert_eq!(args.epicbox_server().unwrap(), server);
 
         let args: SendArgs = serde_json::from_str(
@@ -701,7 +717,7 @@ mod tests {
             args.check().unwrap_err().code,
             EpicErrorCode::InvalidArgument
         );
-        assert_eq!(args.init_tx_args(None).message.as_deref(), Some("hi"));
+        assert_eq!(args.init_tx_args().message.as_deref(), Some("hi"));
         assert_eq!(
             args.epicbox_server().unwrap().url(),
             "ws://box.example:13420"
