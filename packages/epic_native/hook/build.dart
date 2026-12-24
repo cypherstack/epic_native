@@ -117,6 +117,24 @@ RustBuilder? cargoBuilder(BuildInput input) {
           .resolve('../../../../../')
           .toFilePath(),
     });
+    // RandomX's JIT for arm64 calls __clear_cache, which is in the NDK's
+    // compiler runtime and not in Rust's. rustc links with -nodefaultlibs,
+    // so clang leaves that runtime out, and Android then refuses to load
+    // the library: "cannot locate symbol __clear_cache". The libraries
+    // that cargo-ndk and dnix build have no such reference left open.
+    final runtime = _androidCompilerRuntime(compiler.compiler, target);
+    if (runtime != null) {
+      environment['CARGO_ENCODED_RUSTFLAGS'] = [
+        // RustBuilder sets this for the 64-bit targets unless rustflags
+        // are given, as they are here.
+        if (target != 'armv7-linux-androideabi') ...[
+          '-C',
+          'link-arg=-Wl,-z,max-page-size=16384',
+        ],
+        '-C',
+        'link-arg=$runtime',
+      ].join('\x1f');
+    }
   } else if (config.targetOS == OS.linux && compiler != null) {
     environment.addAll({
       'CC_$variable': compiler.compiler.toFilePath(),
@@ -132,6 +150,25 @@ RustBuilder? cargoBuilder(BuildInput input) {
     extraCargoBuildArgs: const ['--locked', '--lib'],
     extraCargoEnvironmentVariables: environment,
   );
+}
+
+/// The NDK's compiler runtime archive for [target], next to [clang] where
+/// the NDK keeps it, or null when it is not there.
+String? _androidCompilerRuntime(Uri clang, String target) {
+  final arch = switch (target) {
+    'aarch64-linux-android' => 'aarch64',
+    'armv7-linux-androideabi' => 'arm',
+    _ => 'x86_64',
+  };
+  final versions = Directory.fromUri(clang.resolve('../lib/clang/'));
+  if (!versions.existsSync()) return null;
+  for (final version in versions.listSync().whereType<Directory>()) {
+    final archive = File.fromUri(
+      version.uri.resolve('lib/linux/libclang_rt.builtins-$arch-android.a'),
+    );
+    if (archive.existsSync()) return archive.path;
+  }
+  return null;
 }
 
 /// The cargo target triple for the asset being built.

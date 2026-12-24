@@ -100,6 +100,64 @@ void main() {
         bin.resolve('${wrapper}24-clang$suffix').toFilePath(),
       );
       expect(environment['CXXSTDLIB_$triple'], 'static:-bundle=c++');
+      // This NDK does not exist, so there is no runtime to link.
+      expect(environment, isNot(contains('CARGO_ENCODED_RUSTFLAGS')));
+    }
+  });
+
+  test("an Android Cargo build links the NDK's compiler runtime", () {
+    // RandomX calls __clear_cache on arm64. Without the runtime Android
+    // does not load the library.
+    final ndk = Directory.systemTemp.createTempSync('epic ndk_');
+    addTearDown(() => ndk.deleteSync(recursive: true));
+    final prebuilt = ndk.uri.resolve('toolchains/llvm/prebuilt/linux-x86_64/');
+    final bin = prebuilt.resolve('bin/');
+    final runtimes = Directory.fromUri(
+      prebuilt.resolve('lib/clang/19/lib/linux/'),
+    )..createSync(recursive: true);
+    for (final (arch, target, runtime, pageSize) in [
+      (Architecture.arm64, 'aarch64-linux-android', 'aarch64', true),
+      (Architecture.arm, 'armv7-linux-androideabi', 'arm', false),
+      (Architecture.x64, 'x86_64-linux-android', 'x86_64', true),
+    ]) {
+      final archive = File.fromUri(
+        runtimes.uri.resolve('libclang_rt.builtins-$runtime-android.a'),
+      )..createSync();
+      final root = Directory.current.uri;
+      final input = BuildInputBuilder()
+        ..setupShared(
+          packageRoot: root,
+          packageName: 'epic_native',
+          userDefines: defines({'build': 'cargo'}),
+          outputFile: root.resolve('output.json'),
+          outputDirectoryShared: root.resolve('shared/'),
+        )
+        ..config.setupBuild(linkingEnabled: false)
+        ..addExtension(
+          CodeAssetExtension(
+            targetOS: OS.android,
+            targetArchitecture: arch,
+            android: AndroidCodeConfig(targetNdkApi: 24),
+            cCompiler: CCompilerConfig(
+              archiver: bin.resolve('llvm-ar'),
+              compiler: bin.resolve('clang'),
+              linker: bin.resolve('ld.lld'),
+            ),
+            linkModePreference: LinkModePreference.dynamic,
+          ),
+        );
+      final environment = hook
+          .cargoBuilder(input.build())!
+          // ignore: experimental_member_use
+          .extraCargoEnvironmentVariables;
+      // One flag per separator, so a path with a space stays whole. The
+      // page size is the flag the builder sets itself when it is given no
+      // rustflags.
+      expect(environment['CARGO_ENCODED_RUSTFLAGS']!.split('\x1f'), [
+        if (pageSize) ...['-C', 'link-arg=-Wl,-z,max-page-size=16384'],
+        '-C',
+        'link-arg=${archive.path}',
+      ], reason: target);
     }
   });
 
