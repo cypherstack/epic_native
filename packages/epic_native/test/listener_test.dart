@@ -27,6 +27,20 @@ Future<int> _closingPort() async {
 const _stopped = EpicListenerStop(stopped: true, error: null);
 
 void main() {
+  test('a refused subscription fails the start and allows a retry', () async {
+    final w = await setUpWallets(blocks: 0);
+    final box = await EpicboxStandIn.start();
+    box.refuseSubscriptions = true;
+    await expectLater(
+      w.alice.startListener(epicboxServer: box.server),
+      throwsA(isA<EpicHttpException>()),
+    );
+    expect(w.alice.currentListener(), isNull);
+    box.refuseSubscriptions = false;
+    final listener = await w.alice.startListener(epicboxServer: box.server);
+    expect(await EpicWalletClient.stopListener(listener.id), _stopped);
+  });
+
   test('a send over Epicbox between two listening wallets', () async {
     final w = await setUpWallets();
     await balanceOf(w.alice);

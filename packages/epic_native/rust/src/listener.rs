@@ -185,8 +185,9 @@ fn run(
                 if let Err(e) = step {
                     break Err(e);
                 }
+                // A successful write alone does not tell us whether the
+                // relay accepted the subscription. Wait for Ok or mail.
                 challenge = Some(str);
-                locked(state).phase = Phase::Running;
             }
             ProtocolResponseV2::Slate {
                 from,
@@ -221,6 +222,7 @@ fn run(
                 // As in epic-wallet, a slate the wallet cannot use is
                 // confirmed like any other, so the server does not send it
                 // again.
+                locked(state).phase = Phase::Running;
                 if let Err(e) = handle_slate(
                     &session,
                     &mut connection,
@@ -248,7 +250,14 @@ fn run(
                 }
             }
             ProtocolResponseV2::Error { kind, description } => {
-                log::error!("Epicbox: the server answered {kind} {description}");
+                // An Ok can also acknowledge ClientDetails. A subsequent
+                // refusal must still end the listener so it can be restarted.
+                break Err(ended(format!(
+                    "the Epicbox server answered {kind} {description}"
+                )));
+            }
+            ProtocolResponseV2::Ok if challenge.is_some() => {
+                locked(state).phase = Phase::Running;
             }
             ProtocolResponseV2::GetVersion { .. } | ProtocolResponseV2::Ok => {}
         }

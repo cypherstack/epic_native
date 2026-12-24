@@ -134,6 +134,9 @@ class EpicboxStandIn {
   /// Answer a posted slate with an error.
   bool refusePosts = false;
 
+  /// Whether to reject the subscription while keeping the socket open.
+  bool refuseSubscriptions = false;
+
   int get port => _http.port;
 
   /// This server, as a wallet is told about it.
@@ -191,6 +194,14 @@ class EpicboxStandIn {
           case 'Subscribe':
             expect(r['signature'], isNotEmpty);
             requests.add('Subscribe ${r['address']}');
+            if (refuseSubscriptions) {
+              _say(socket, {
+                'type': 'Error',
+                'kind': 'InvalidRequest',
+                'description': 'subscription refused',
+              });
+              return;
+            }
             _subscribed[socket] = r['address']! as String;
             _say(socket, {'type': 'Ok'});
           case 'PostSlate':
