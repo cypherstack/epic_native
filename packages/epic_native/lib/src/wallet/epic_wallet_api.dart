@@ -292,12 +292,11 @@ abstract interface class EpicWalletApi {
   /// stays open. The wallet still refuses new calls, and calling [close]
   /// again tries step 4 again.
   ///
-  /// The wallet's Epicbox listener is told to stop and ends within a
-  /// second, unless it is still connecting, which it gives up after half a
-  /// minute at most, or in the middle of a slate, which it finishes
-  /// first. Until it has ended it keeps the wallet directory: opening the
-  /// wallet again then throws [EpicWalletBusyException]. Without a
-  /// listener the directory is free when the returned future completes.
+  /// The wallet's Epicbox listener is told to stop. One that is in the
+  /// middle of a slate finishes it first and keeps the wallet directory
+  /// until then: opening the wallet again throws
+  /// [EpicWalletBusyException]. Otherwise the directory is free when the
+  /// returned future completes.
   ///
   /// The [events] stream is closed without waiting for its listeners, so a
   /// paused listener cannot stall this future.

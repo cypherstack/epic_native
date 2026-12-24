@@ -128,9 +128,9 @@ struct EpicFfiResult epic_wallet_open(const char *config_json, const char *passw
 /*
  Removes the handle from the registry. The backend closes when the last
  in-flight call on it returns. A listener started for the wallet is told
- to stop and keeps the backend open until it has; `epic_listener_stop`
- waits for that. Call it once per handle: a second call gets
- InvalidHandle.
+ to stop; one that is working on a slate keeps the backend open until the
+ slate is done, which `epic_listener_stop` waits for. Call it once per
+ handle: a second call gets InvalidHandle.
  */
 struct EpicFfiResult epic_wallet_close(uint64_t handle);
 
@@ -213,12 +213,12 @@ struct EpicFfiResult epic_listener_current(uint64_t handle);
 struct EpicFfiResult epic_listener_status(uint64_t listener_id);
 
 /*
- Stops a listener and waits up to ten seconds for its thread to end.
- Returns `{"stopped", "error"}`. When `stopped` is true the listener is
- gone, and `error` is why it ended if it ended on its own. An id that is
- no longer registered reports stopped. When `stopped` is false the
- listener is still stopping (it is in the middle of a slate), stays
- registered, and the call can be repeated.
+ Stops a listener. Returns `{"stopped", "error"}`. When `stopped` is true
+ the listener is gone: it works on no slate and takes none on, and
+ `error` is why it ended if it ended on its own. An id that is no longer
+ registered reports stopped. A listener in the middle of a slate is
+ waited for, up to ten seconds: when `stopped` is false it is still at
+ it, stays registered, and the call can be repeated.
  */
 struct EpicFfiResult epic_listener_stop(uint64_t listener_id);
 

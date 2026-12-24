@@ -316,11 +316,12 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
     return EpicListenerStatus.parse(readString(json['status'], 'status'));
   }
 
-  /// Stops the listener with this id and waits up to ten seconds for it to
-  /// end. An id that names no listener counts as stopped.
+  /// Stops the listener with this id. An id that names no listener counts
+  /// as stopped.
   ///
-  /// When the result's `stopped` is false the listener is still ending and
-  /// stays registered; call this again to wait again.
+  /// A listener in the middle of a slate is waited for, up to ten seconds.
+  /// When the result's `stopped` is false it is still at it and stays
+  /// registered; call this again to wait again.
   static Future<EpicListenerStop> stopListener(int listenerId) {
     final nativeId = requireU64(listenerId, 'listenerId');
     return Isolate.run(() {

@@ -349,7 +349,7 @@ void main() {
     listener = await w.alice.startListener(epicboxServer: box.server);
     expect(w.alice.currentListener(), listener);
 
-    // The listener holds the wallet: it cannot be deleted from under it.
+    // An open wallet cannot be deleted from under its listener.
     final aliceDir = w.alice.walletDir;
     await expectLater(
       EpicWalletClient.delete(walletDir: aliceDir),

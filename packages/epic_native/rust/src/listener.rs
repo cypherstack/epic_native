@@ -12,14 +12,16 @@
 //! arrives that it cannot read. It does not reconnect: the caller starts a
 //! new one.
 //!
-//! The listener holds its wallet's session, so the backend of a wallet that
-//! is closed while its listener runs stays open until the listener's thread
-//! has ended, which `epic_listener_stop` waits for.
+//! The listener holds its wallet's session only while it works on a slate:
+//! the backend of a wallet that is closed in the middle of one stays open
+//! until the slate is done, which `epic_listener_stop` waits for. A
+//! listener that is connecting, or waiting on its connection, keeps nothing
+//! of the wallet open, and once it is told to stop it takes on no slate.
 
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -32,8 +34,13 @@ use crate::error::{
 };
 use crate::handle::{get_session, lookup_session, WalletSession};
 
-/// How long `epic_listener_stop` waits for the listener's thread.
+/// How long `epic_listener_stop` waits for a listener that is working on a
+/// slate.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long it waits for the thread of one that is not: enough for a
+/// listener that waits on its connection to see that it was stopped. One
+/// that is still connecting then is left to end by itself.
+const IDLE_WAIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +66,8 @@ struct Listener {
     /// The wallet's Epicbox address on the listener's server.
     address: String,
     cancelled: Arc<AtomicBool>,
+    /// Set while the thread works on a slate.
+    working: Arc<AtomicBool>,
     state: Arc<Mutex<State>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -109,6 +118,22 @@ pub(crate) fn cancel_for_wallet(handle: u64) {
     }
 }
 
+/// Marks the listener as working on a slate until it is dropped.
+struct Working<'a>(&'a AtomicBool);
+
+impl<'a> Working<'a> {
+    fn start(working: &'a AtomicBool) -> Working<'a> {
+        working.store(true, Ordering::SeqCst);
+        Working(working)
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Marks the listener as exited when the thread ends, however it ends.
 struct Exit(Arc<Mutex<State>>);
 
@@ -125,10 +150,11 @@ fn ended(message: impl Into<String>) -> EpicError {
 /// The listener's loop, epic-wallet's subscription loop: answer every
 /// challenge with a subscription, handle every slate and confirm it.
 fn run(
-    session: &WalletSession,
+    wallet: &Weak<WalletSession>,
     server: &EpicboxServer,
     identity: &Identity,
     cancelled: &AtomicBool,
+    working: &AtomicBool,
     state: &Mutex<State>,
 ) -> Result<(), EpicError> {
     let mut connection = Connection::open(server)?;
@@ -169,6 +195,20 @@ fn run(
                 epicboxmsgid,
                 ..
             } => {
+                // From here to the confirmation the listener works on a
+                // slate, and a stop waits for it. One that was told to stop
+                // before takes none on: the server keeps the slate for the
+                // wallet's next listener. The flag is set before the look
+                // at the stop, which is set before its look at the flag,
+                // so one of the two sees the other.
+                let _working = Working::start(working);
+                if cancelled.load(Ordering::SeqCst) {
+                    break Ok(());
+                }
+                // Gone when the wallet was closed.
+                let Some(session) = wallet.upgrade() else {
+                    break Ok(());
+                };
                 let (slate, from) = match identity.open(from, str, signature) {
                     Ok(opened) => opened,
                     Err(e) => {
@@ -181,14 +221,22 @@ fn run(
                 // As in epic-wallet, a slate the wallet cannot use is
                 // confirmed like any other, so the server does not send it
                 // again.
-                if let Err(e) =
-                    handle_slate(session, &mut connection, identity, &from, &slate, cancelled)
-                {
+                if let Err(e) = handle_slate(
+                    &session,
+                    &mut connection,
+                    identity,
+                    &from,
+                    &slate,
+                    cancelled,
+                ) {
                     log::error!(
                         "Epicbox: slate from {from} was not processed: {}",
                         e.message
                     );
                 }
+                // The wallet's backend, if the wallet was closed meanwhile,
+                // closes here.
+                drop(session);
                 let confirmed = match &challenge {
                     Some(challenge) => connection
                         .subscribe(identity, challenge)
@@ -284,15 +332,17 @@ pub unsafe extern "C" fn epic_listener_start(
         let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
         let address = identity.address.to_string();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let working = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(State { phase: Phase::Starting, error: None }));
         let worker = {
-            let (cancelled, state) = (cancelled.clone(), state.clone());
+            let (cancelled, working, state) = (cancelled.clone(), working.clone(), state.clone());
+            let wallet = Arc::downgrade(&session);
             thread::Builder::new()
                 .name("epicbox-listener".to_owned())
                 .spawn(move || {
                     let _exit = Exit(state.clone());
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        run(&session, &server, &identity, &cancelled, &state)
+                        run(&wallet, &server, &identity, &cancelled, &working, &state)
                     }))
                     .unwrap_or_else(|payload| Err(caught_panic(payload)));
                     match result {
@@ -302,10 +352,6 @@ pub unsafe extern "C" fn epic_listener_start(
                             locked(&state).error = Some(e.message);
                         }
                     }
-                    // The session, and with it the wallet's backend if the
-                    // wallet was closed meanwhile, is dropped before the
-                    // listener reads as exited.
-                    drop(session);
                 })
                 .map_err(|e| {
                     EpicError::internal(format!("could not start a listener thread: {e}"))
@@ -316,6 +362,7 @@ pub unsafe extern "C" fn epic_listener_start(
             wallet: handle,
             address,
             cancelled,
+            working,
             state,
             worker: Mutex::new(Some(worker)),
         });
@@ -348,12 +395,12 @@ pub extern "C" fn epic_listener_status(listener_id: u64) -> EpicFfiResult {
     }
 }
 
-/// Stops a listener and waits up to ten seconds for its thread to end.
-/// Returns `{"stopped", "error"}`. When `stopped` is true the listener is
-/// gone, and `error` is why it ended if it ended on its own. An id that is
-/// no longer registered reports stopped. When `stopped` is false the
-/// listener is still stopping (it is in the middle of a slate), stays
-/// registered, and the call can be repeated.
+/// Stops a listener. Returns `{"stopped", "error"}`. When `stopped` is true
+/// the listener is gone: it works on no slate and takes none on, and
+/// `error` is why it ended if it ended on its own. An id that is no longer
+/// registered reports stopped. A listener in the middle of a slate is
+/// waited for, up to ten seconds: when `stopped` is false it is still at
+/// it, stays registered, and the call can be repeated.
 #[no_mangle]
 pub extern "C" fn epic_listener_stop(listener_id: u64) -> EpicFfiResult {
     ffi_guard! {
@@ -364,15 +411,28 @@ pub extern "C" fn epic_listener_stop(listener_id: u64) -> EpicFfiResult {
             return response(true, None);
         };
         listener.cancel();
-        let deadline = Instant::now() + STOP_WAIT;
+        let asked = Instant::now();
         while !listener.finished() {
-            if Instant::now() >= deadline {
-                return response(false, None);
+            let waited = asked.elapsed();
+            if listener.working.load(Ordering::SeqCst) {
+                if waited >= STOP_WAIT {
+                    return response(false, None);
+                }
+            } else if waited >= IDLE_WAIT {
+                // It is connecting, or its connection does not answer. It
+                // holds nothing of the wallet and takes on no slate, and
+                // its thread ends by itself.
+                log::info!("Epicbox listener {listener_id} is left to end by itself");
+                break;
             }
             thread::sleep(POLL);
         }
         locked(&LISTENERS).retain(|l| l.id != listener_id);
-        let error = listener.join();
+        let error = if listener.finished() {
+            listener.join()
+        } else {
+            None
+        };
         response(true, error)
     }
 }
@@ -387,6 +447,7 @@ mod tests {
             wallet: 2,
             address: "key@box.example".to_owned(),
             cancelled: Arc::new(AtomicBool::new(cancelled)),
+            working: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(State { phase, error: None })),
             worker: Mutex::new(None),
         }
@@ -410,6 +471,16 @@ mod tests {
         drop(Exit(l.state.clone()));
         assert!(l.finished());
         assert_eq!(l.join().as_deref(), Some("the connection failed"));
+    }
+
+    #[test]
+    fn working_lasts_as_long_as_its_guard() {
+        let l = listener(Phase::Running, false);
+        {
+            let _working = Working::start(&l.working);
+            assert!(l.working.load(Ordering::SeqCst));
+        }
+        assert!(!l.working.load(Ordering::SeqCst));
     }
 
     #[test]

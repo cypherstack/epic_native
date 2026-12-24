@@ -85,11 +85,9 @@ final class EpicListenerStop {
     );
   }
 
-  /// True once the listener is gone. False when it is still stopping: it
-  /// gives up a connection it is still setting up after half a minute at
-  /// most, and it finishes the slate it is working on first, which can
-  /// take minutes while it waits for a transaction to show in the node's
-  /// pool. It stays registered then, and stopping it again waits again.
+  /// True once the listener is gone: it works on no slate and takes none
+  /// on. False when it is in the middle of a slate, which it finishes
+  /// first. It stays registered then, and stopping it again waits again.
   final bool stopped;
 
   /// Why the listener ended, when it ended on its own and not because it

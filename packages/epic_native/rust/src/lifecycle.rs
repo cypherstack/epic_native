@@ -465,9 +465,9 @@ pub unsafe extern "C" fn epic_wallet_open(
 
 /// Removes the handle from the registry. The backend closes when the last
 /// in-flight call on it returns. A listener started for the wallet is told
-/// to stop and keeps the backend open until it has; `epic_listener_stop`
-/// waits for that. Call it once per handle: a second call gets
-/// InvalidHandle.
+/// to stop; one that is working on a slate keeps the backend open until the
+/// slate is done, which `epic_listener_stop` waits for. Call it once per
+/// handle: a second call gets InvalidHandle.
 #[no_mangle]
 pub extern "C" fn epic_wallet_close(handle: u64) -> EpicFfiResult {
     ffi_guard! {
@@ -549,7 +549,10 @@ pub unsafe extern "C" fn epic_wallet_delete(
             // Close it only when no other call still holds it. Otherwise the
             // directory lease below would be busy anyway, and the caller
             // keeps a usable handle together with the WalletBusy error.
-            drop(remove_session_if_idle(handle)?);
+            if let Some(closed) = remove_session_if_idle(handle)? {
+                crate::listener::cancel_for_wallet(handle);
+                drop(closed);
+            }
         }
         let Some(target) = target else {
             return Ok(None);

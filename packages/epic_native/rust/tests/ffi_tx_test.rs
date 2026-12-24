@@ -1213,9 +1213,9 @@ fn listener_on_an_unreachable_server() {
     close(bob);
 }
 
-/// A listener holds its wallet and is the wallet's only one. It ends when
-/// it is stopped, when the server ends the connection and when its wallet
-/// is closed.
+/// A listener is its wallet's only one. It ends when it is stopped, when
+/// the server ends the connection and when its wallet is closed or
+/// deleted.
 #[test]
 fn a_listener_ends_with_its_wallet() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1241,12 +1241,6 @@ fn a_listener_ends_with_its_wallet() {
     let started = server.listen(alice);
     let id = u(&started["listener_id"]);
 
-    // The listener holds the wallet: it cannot be deleted from under it.
-    let dir = cs(tmp.path().join("alice").to_str().unwrap());
-    let e = call!(epic_wallet_delete(dir.as_ptr(), alice)).unwrap_err();
-    assert_eq!(e.0, WALLET_BUSY, "{}", e.1);
-    assert_eq!(listener_status(id), "running");
-
     // Closing the wallet cancels the listener. The handle is gone at once,
     // the listener within its next look at the connection.
     close(alice);
@@ -1266,7 +1260,69 @@ fn a_listener_ends_with_its_wallet() {
         &tmp.path().join("alice"),
         "alice",
     );
+
+    // Deleting an open wallet closes it, which stops its listener too.
+    let started = server.listen(alice);
+    let id = u(&started["listener_id"]);
+    let dir = cs(tmp.path().join("alice").to_str().unwrap());
+    call!(epic_wallet_delete(dir.as_ptr(), alice)).unwrap();
+    assert!(!tmp.path().join("alice").join("wallet_data").exists());
+    assert!(wait_for_status(id, "exited", 20));
+    close(bob);
+}
+
+/// A listener whose server takes the connection and then says nothing is
+/// still connecting, for as long as the handshake's timeout. It keeps
+/// nothing of its wallet meanwhile: a stop does not wait for it, and the
+/// wallet's directory is free as soon as the wallet is closed.
+#[test]
+fn a_listener_that_is_connecting_does_not_hold_its_wallet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_and_bob(tmp.path(), 0);
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in silent.incoming() {
+            held.push(stream);
+        }
+    });
+    let host = cs("127.0.0.1");
+    let listen = |wallet: u64| {
+        let started = call!(epic_listener_start(wallet, host.as_ptr(), port, true)).unwrap();
+        assert_eq!(listener_status(u(&started["listener_id"])), "starting");
+        started
+    };
+
+    // Stopped while it waits for the server.
+    let started = listen(alice);
+    let asked = Instant::now();
+    assert_eq!(stop(&started), json!({"stopped": true, "error": null}));
+    assert!(
+        asked.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(call!(epic_listener_current(alice)).unwrap(), no_listener());
+
+    // Closed while it waits: the wallet opens again at once.
+    listen(alice);
     close(alice);
+    let alice = test_wallet(
+        &tmp.path().join("chain"),
+        &tmp.path().join("alice"),
+        "alice",
+    );
+
+    // Deleted while it waits.
+    listen(alice);
+    let dir = cs(tmp.path().join("alice").to_str().unwrap());
+    call!(epic_wallet_delete(dir.as_ptr(), alice)).unwrap();
+    assert!(!tmp.path().join("alice").join("wallet_data").exists());
+    assert_eq!(
+        code_of(call!(epic_wallet_get_address(alice, 0))),
+        INVALID_HANDLE
+    );
     close(bob);
 }
 
