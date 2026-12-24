@@ -93,9 +93,11 @@ void main() {
           // ignore: experimental_member_use
           .extraCargoEnvironmentVariables;
       expect(environment['ANDROID_NDK_ROOT'], ndk.toFilePath());
+      // The NDK's compiler wrappers are .cmd files on Windows.
+      final suffix = Platform.isWindows ? '.cmd' : '';
       expect(
         environment['CC_$triple'],
-        bin.resolve('${wrapper}24-clang').toFilePath(),
+        bin.resolve('${wrapper}24-clang$suffix').toFilePath(),
       );
       expect(environment['CXXSTDLIB_$triple'], 'static:-bundle=c++');
     }
