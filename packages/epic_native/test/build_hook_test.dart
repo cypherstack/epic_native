@@ -54,6 +54,53 @@ void main() {
     expect(builder({'test_utils': true})!.features, ['test-utils']);
   });
 
+  test('an Android Cargo build names the NDK for CMake', () {
+    // RandomX and ProgPoW build with CMake, which finds the NDK through
+    // ANDROID_NDK_ROOT and fails without it.
+    final ndk = Uri.directory('/sdk/ndk/28.2.13676358');
+    final bin = ndk.resolve('toolchains/llvm/prebuilt/linux-x86_64/bin/');
+    for (final (arch, triple, wrapper) in [
+      (Architecture.arm64, 'aarch64_linux_android', 'aarch64-linux-android'),
+      (Architecture.arm, 'armv7_linux_androideabi', 'armv7a-linux-androideabi'),
+      (Architecture.x64, 'x86_64_linux_android', 'x86_64-linux-android'),
+    ]) {
+      final root = Directory.current.uri;
+      final input = BuildInputBuilder()
+        ..setupShared(
+          packageRoot: root,
+          packageName: 'epic_native',
+          userDefines: defines({'build': 'cargo'}),
+          outputFile: root.resolve('output.json'),
+          outputDirectoryShared: root.resolve('shared/'),
+        )
+        ..config.setupBuild(linkingEnabled: false)
+        ..addExtension(
+          CodeAssetExtension(
+            targetOS: OS.android,
+            targetArchitecture: arch,
+            android: AndroidCodeConfig(targetNdkApi: 24),
+            cCompiler: CCompilerConfig(
+              archiver: bin.resolve('llvm-ar'),
+              compiler: bin.resolve('clang'),
+              linker: bin.resolve('ld.lld'),
+            ),
+            linkModePreference: LinkModePreference.dynamic,
+          ),
+        );
+      final environment = hook
+          .cargoBuilder(input.build())!
+          // The builder shows what it gives Cargo only through this field.
+          // ignore: experimental_member_use
+          .extraCargoEnvironmentVariables;
+      expect(environment['ANDROID_NDK_ROOT'], ndk.toFilePath());
+      expect(
+        environment['CC_$triple'],
+        bin.resolve('${wrapper}24-clang').toFilePath(),
+      );
+      expect(environment['CXXSTDLIB_$triple'], 'static:-bundle=c++');
+    }
+  });
+
   test('Cargo tracks src as a directory and each source file once', () {
     final crate = Directory.systemTemp.createTempSync('epic_cargo_');
     addTearDown(() => crate.deleteSync(recursive: true));

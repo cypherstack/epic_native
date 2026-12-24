@@ -111,6 +111,11 @@ RustBuilder? cargoBuilder(BuildInput input) {
           .resolve('$ndkTarget$api-clang++$suffix')
           .toFilePath(),
       linker: cc,
+      // RandomX and ProgPoW are built by CMake, which looks for the NDK
+      // here. The compiler is in <ndk>/toolchains/llvm/prebuilt/<host>/bin.
+      'ANDROID_NDK_ROOT': compiler.compiler
+          .resolve('../../../../../')
+          .toFilePath(),
     });
   } else if (config.targetOS == OS.linux && compiler != null) {
     environment.addAll({
