@@ -789,7 +789,7 @@ impl Epicbox {
                                 s(&r["wallet_mode"]),
                                 s(&r["protocol_version"])
                             ));
-                            None
+                            Some(json!({"type": "Ok"}))
                         }
                         "Subscribe" => {
                             let key = s(&r["address"]).to_owned();
@@ -957,6 +957,7 @@ fn send_over_epicbox() {
 
     // Each wallet has a listener of its own.
     let alice_listener = server.listen(alice);
+    assert!(server.wait_for("ClientDetails ", 1, 5));
     let bob_listener = server.listen(bob);
     assert_eq!(alice_listener["handle"], alice);
     assert_eq!(alice_listener["address"], server.address(&alice_key));
@@ -964,14 +965,15 @@ fn send_over_epicbox() {
     assert_ne!(alice_listener["listener_id"], bob_listener["listener_id"]);
     assert_eq!(call!(epic_listener_current(alice)).unwrap(), alice_listener);
     assert_eq!(call!(epic_listener_current(bob)).unwrap(), bob_listener);
-    // A listener says what it is once, then subscribes.
+    // The relay replies Ok to both requests, so Subscribe must be first.
+    assert!(server.wait_for("ClientDetails ", 2, 5));
     assert_eq!(
         server.requests(),
         [
-            "ClientDetails 4.0.0 listener 3.0.0".to_owned(),
             format!("Subscribe {alice_key}"),
             "ClientDetails 4.0.0 listener 3.0.0".to_owned(),
             format!("Subscribe {bob_key}"),
+            "ClientDetails 4.0.0 listener 3.0.0".to_owned(),
         ]
     );
 

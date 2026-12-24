@@ -72,6 +72,7 @@ void main() {
     final aliceListener = await w.alice.startListener(
       epicboxServer: box.server,
     );
+    expect(await waitUntil(() => box.count('ClientDetails ') == 1), isTrue);
     final bobListener = await w.bob.startListener(epicboxServer: box.server);
     expect(aliceListener.walletHandle, w.alice.nativeHandle);
     expect(aliceListener.address, box.addressOf(aliceKey));
