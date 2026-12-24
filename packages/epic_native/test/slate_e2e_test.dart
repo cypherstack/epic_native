@@ -234,6 +234,18 @@ void main() {
     );
   });
 
+  test('a pasted foreign API URL reaches the same HTTP endpoint', () async {
+    final w = await setUpWallets();
+    await balanceOf(w.alice);
+    final peer = await WalletPeer.start(w.bob, PeerAnswer.receives);
+    final sent = await w.alice.send(
+      sendOf(epic),
+      address: '${peer.url}/v2/foreign/',
+    );
+    expect(sent.amount, epic);
+    expect(peer.asked, ['check_version', 'receive_tx']);
+  });
+
   test('a send to an http address completes in one call', () async {
     final w = await setUpWallets();
     await balanceOf(w.alice);

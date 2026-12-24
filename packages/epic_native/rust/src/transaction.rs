@@ -566,8 +566,10 @@ pub unsafe extern "C" fn epic_tx_send(handle: u64, args_json: *const c_char) -> 
             .filter(|a| !a.is_empty())
             .ok_or_else(|| EpicError::invalid_argument("address is required"))?;
 
-        if parse_address(address)?.kind == "http" {
-            let slate = send_http(&session, &args, address)?;
+        let parsed = parse_address(address)?;
+        if parsed.kind == "http" {
+            // The wallet sender appends /v2/foreign to the base URL.
+            let slate = send_http(&session, &args, &parsed.address)?;
             return to_json(&slate_out(&slate).map_err(|e| with_slate_id(e, &slate.id))?);
         }
 
