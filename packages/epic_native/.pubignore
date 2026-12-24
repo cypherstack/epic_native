@@ -1,0 +1,15 @@
+# The interop suite uses throwaway wallets and the legacy plugin from Git.
+/test/
+/test_consumer/
+/tool/legacy_fixture.dart
+/tool/src/legacy_library.dart
+
+# Local build output and dependency overrides.
+target/
+.dart_tool/
+build/
+.dnix-build
+/shared/
+/result
+/result-*
+pubspec_overrides.yaml
