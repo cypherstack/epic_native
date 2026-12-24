@@ -76,12 +76,16 @@ pub extern "C" fn epic_wallet_scan(
         let _guard = ScanGuard(&session.scan_state);
         let mask = session.mask();
 
-        let (tip, _) = session.node_client()?.get_chain_tip()?;
+        // The legacy scan distinguished failure to establish a range from
+        // failure while scanning that range. Keep the underlying node error.
+        let (tip, _) = session.node_client()?.get_chain_tip().map_err(|e| {
+            EpicError::from(e).with_details(serde_json::json!({"reason": "scan_tip_unavailable"}))
+        })?;
         if tip == 0 {
             return Err(EpicError::new(
                 EpicErrorCode::Node,
                 "unable to scan: the node reported no chain height",
-            ));
+            ).with_details(serde_json::json!({"reason": "scan_tip_unavailable"})));
         }
         let end = start_height.saturating_add(block_count).min(tip);
         // The height the scan reached is what flutter_libepiccash stored

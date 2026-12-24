@@ -463,6 +463,7 @@ fn scan_walks_the_chain_in_ranges() {
     // again.
     assert!(refuse_next_range(second));
     let e = call!(epic_wallet_scan(second, 1, 100)).unwrap_err();
+    assert_ne!(e.1["details"]["reason"], "scan_tip_unavailable");
     assert_eq!(e.0, NODE, "{}", e.1);
     let v = call!(epic_wallet_scan(second, 1, 100)).unwrap();
     assert_eq!(v, json!({"scanned_height": 10, "tip_height": 10}));
@@ -627,6 +628,26 @@ fn two_wallets_on_many_threads() {
     }
     close(one);
     close(two);
+}
+
+#[test]
+fn scan_identifies_an_unavailable_tip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = create(&path_str(&tmp.path().join("w")), AUTOMATED, None).unwrap();
+    // Both an unreachable node and a node with height zero fail before a range.
+    for url in ["http://127.0.0.1:1".to_string(), scripted_node(0)] {
+        call!(epic_wallet_update_network(
+            h,
+            cs(&url).as_ptr(),
+            ptr::null(),
+            true
+        ))
+        .unwrap();
+        let (code, e) = call!(epic_wallet_scan(h, 1, 10)).unwrap_err();
+        assert_eq!(code, NODE);
+        assert_eq!(e["details"]["reason"], "scan_tip_unavailable");
+    }
+    close(h);
 }
 
 #[test]
