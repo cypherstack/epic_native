@@ -1400,7 +1400,10 @@ fn argument_errors() {
         to["address"] = json!("http://127.0.0.1:1");
         assert_eq!(code_of(send(alice, to)), INVALID_ARGUMENT, "{bad}");
     }
-    assert_eq!(code_of(estimate(alice, 0)), INVALID_ARGUMENT);
+    assert_eq!(
+        call!(epic_tx_estimate_fee(alice, 0, 1, true)).unwrap(),
+        json!({"fee": FEE_TWO_INPUTS, "amount": 0, "total": 2 * REWARD})
+    );
     assert_eq!(code_of(estimate(alice, u64::MAX)), INVALID_ARGUMENT);
 
     // Where a send goes.

@@ -26,8 +26,9 @@ import 'epic_wallet_event.dart';
 /// It is not called `EpicWallet` because Stack Wallet's own wallet class for
 /// EPIC holds one of these.
 ///
-/// Operations of one wallet run one after another in the order they were
-/// called. Amounts are `BigInt` base units; see `formatEpic` and `parseEpic`.
+/// Operations of one wallet run in order, except for [startListener] and
+/// [currentListener], which can run during a scan. Amounts are `BigInt` base
+/// units. See `formatEpic` and `parseEpic`.
 ///
 /// Errors reach the caller in three ways:
 /// - A bad argument ([ArgumentError]: a negative or out of range number, an
@@ -148,8 +149,9 @@ abstract interface class EpicWalletApi {
   /// Computes the fee a send of [amount] would pay, without saving or
   /// locking anything.
   ///
-  /// Selects inputs as [initSend] would, from the outputs the wallet knows
-  /// now: it does not ask the node, so refresh with [getBalance] first.
+  /// Reads the tip and refreshes outputs from the node before selecting
+  /// inputs as [initSend] would. A quote can use a zero amount. A send
+  /// still requires a positive amount.
   /// [selectionStrategyIsAll] spends every spendable output (up to 500)
   /// instead of only as many of the smallest as needed.
   ///

@@ -75,6 +75,11 @@ fn check_amount(amount: u64) -> Result<(), EpicError> {
             "amount must be greater than zero",
         ));
     }
+    check_estimate_amount(amount)
+}
+
+// A quote can be requested before the amount is known.
+fn check_estimate_amount(amount: u64) -> Result<(), EpicError> {
     if amount > MAX_AMOUNT {
         return Err(EpicError::invalid_argument(format!(
             "amount must be at most {MAX_AMOUNT} base units, got {amount}"
@@ -244,7 +249,7 @@ pub extern "C" fn epic_tx_estimate_fee(
     ffi_guard! {
         let session = get_session(handle)?;
         session.require_network()?;
-        check_amount(amount)?;
+        check_estimate_amount(amount)?;
         let args = InitTxArgs {
             src_acct_name: None,
             amount,

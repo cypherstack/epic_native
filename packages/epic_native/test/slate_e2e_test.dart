@@ -345,10 +345,14 @@ void main() {
         reason: '$bad',
       );
     }
-    await expectLater(
-      w.alice.estimateFee(amount: BigInt.zero, minimumConfirmations: 1),
-      throwsA(isA<EpicInvalidArgumentException>()),
+    final quote = await w.alice.estimateFee(
+      amount: BigInt.zero,
+      minimumConfirmations: 1,
+      selectionStrategyIsAll: true,
     );
+    expect(quote.amount, BigInt.zero);
+    expect(quote.fee, BigInt.from(700000));
+    expect(quote.total, spendable);
 
     // Where a send goes.
     for (final missing in ['', '  ']) {
