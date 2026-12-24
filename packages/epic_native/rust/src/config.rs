@@ -74,13 +74,14 @@ impl Drop for NetworkLease {
 
 /// For unit tests that need a chain type: waits until no other test holds
 /// one, then claims it. Wallet tests all run on the automated testing chain
-/// and do not need this.
+/// and do not need this. The lease comes first in what is returned, so it
+/// is given up before the next test is let in.
 #[cfg(test)]
-pub(crate) fn test_network(chain_type: ChainTypes) -> (MutexGuard<'static, ()>, NetworkLease) {
+pub(crate) fn test_network(chain_type: ChainTypes) -> (NetworkLease, MutexGuard<'static, ()>) {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let lease = NetworkLease::claim(chain_type).expect("no other network is claimed");
-    (guard, lease)
+    (lease, guard)
 }
 
 /// `config_json` accepted by `epic_wallet_create` and `epic_wallet_open`.
