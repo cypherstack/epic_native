@@ -95,9 +95,15 @@ listener does not reconnect: it ends when its connection does, so look at
 `stopListener` ends a running one, and closing the wallet stops its
 listener.
 
-A send to an Epicbox address posts the slate and returns. The transaction
-is finalized and posted when the other wallet's answer arrives, so the
-sending wallet's listener has to run on the same server until then.
+A send to an Epicbox address returns after writing the slate unless the
+server reports a refusal during the short wait for its reply. A return
+does not prove delivery. The sending wallet's listener must run on the
+same server to receive the answer and finalize the payment.
+
+The listener posts the finalized transaction directly to the configured
+node. It does not select an onion address or start a SOCKS connection
+when a node advertises onion addresses. Choose the node and network
+route accordingly.
 
 ## Build options
 
