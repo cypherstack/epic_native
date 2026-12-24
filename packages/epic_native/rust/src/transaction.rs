@@ -280,8 +280,8 @@ struct TxOut {
     /// went to or a slate came from. Null for a transaction that was
     /// exchanged as slates or over HTTP.
     address: Option<String>,
-    creation_ts: String,
-    confirmation_ts: Option<String>,
+    creation_ts: Value,
+    confirmation_ts: Value,
     confirmed: bool,
     /// Height of the block that confirmed the transaction.
     confirmation_height: Option<u64>,
@@ -342,8 +342,9 @@ fn tx_out(t: TxLogEntry) -> Result<TxOut, EpicError> {
         slate_id: t.tx_slate_id.map(|u| u.to_string()),
         tx_type: tx_type_name(&t.tx_type),
         address: t.public_addr,
-        creation_ts: t.creation_ts.to_rfc3339(),
-        confirmation_ts: t.confirmation_ts.map(|ts| ts.to_rfc3339()),
+        // Use the same UTC spelling and precision as a serialized TxLogEntry.
+        creation_ts: serde_json::to_value(t.creation_ts)?,
+        confirmation_ts: serde_json::to_value(t.confirmation_ts)?,
         confirmed: t.confirmed,
         confirmation_height: t.confirmation_height.map(json_u64),
         num_inputs: t.num_inputs,

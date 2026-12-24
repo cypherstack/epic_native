@@ -118,6 +118,8 @@ final class EpicTxLogEntry {
     required this.address,
     required this.creationTime,
     required this.confirmationTime,
+    this.creationTimestamp,
+    this.confirmationTimestamp,
     required this.confirmed,
     required this.confirmationHeight,
     required this.numInputs,
@@ -143,6 +145,11 @@ final class EpicTxLogEntry {
       type: EpicTxType.parse(readString(json['type'], 'type')),
       address: readOptionalString(json['address'], 'address'),
       creationTime: readDateTime(json['creation_ts'], 'creation_ts'),
+      creationTimestamp: readString(json['creation_ts'], 'creation_ts'),
+      confirmationTimestamp: readOptionalString(
+        json['confirmation_ts'],
+        'confirmation_ts',
+      ),
       confirmationTime: readOptionalDateTime(
         json['confirmation_ts'],
         'confirmation_ts',
@@ -209,6 +216,12 @@ final class EpicTxLogEntry {
   /// When the wallet saw it confirmed, UTC, or null.
   final DateTime? confirmationTime;
 
+  /// Original UTC text, which can have finer precision than [DateTime].
+  final String? creationTimestamp;
+
+  /// Original UTC confirmation text, when available.
+  final String? confirmationTimestamp;
+
   /// Whether the transaction is on the chain.
   final bool confirmed;
 
@@ -266,6 +279,8 @@ final class EpicTxLogEntry {
       other.address == address &&
       other.creationTime == creationTime &&
       other.confirmationTime == confirmationTime &&
+      other.creationTimestamp == creationTimestamp &&
+      other.confirmationTimestamp == confirmationTimestamp &&
       other.confirmed == confirmed &&
       other.confirmationHeight == confirmationHeight &&
       other.numInputs == numInputs &&
@@ -292,8 +307,8 @@ final class EpicTxLogEntry {
     slateId,
     type,
     address,
-    creationTime,
-    confirmationTime,
+    Object.hash(creationTime, creationTimestamp),
+    Object.hash(confirmationTime, confirmationTimestamp),
     confirmed,
     confirmationHeight,
     numInputs,

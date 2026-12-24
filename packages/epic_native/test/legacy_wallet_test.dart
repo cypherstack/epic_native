@@ -161,6 +161,12 @@ void main() {
       expect(tx.slateId, legacy['tx_slate_id'], reason: reason);
       expect(tx.type.wireName, legacy['tx_type'], reason: reason);
       expect(tx.address, legacy['public_addr'], reason: reason);
+      expect(tx.creationTimestamp, legacy['creation_ts'], reason: reason);
+      expect(
+        tx.confirmationTimestamp,
+        legacy['confirmation_ts'],
+        reason: reason,
+      );
       expect(tx.creationTime, time(legacy['creation_ts']), reason: reason);
       expect(
         tx.confirmationTime,
