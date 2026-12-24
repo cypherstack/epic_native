@@ -27,6 +27,24 @@ Future<int> _closingPort() async {
 const _stopped = EpicListenerStop(stopped: true, error: null);
 
 void main() {
+  test(
+    'the Ok for ClientDetails cannot complete a pending subscription',
+    () async {
+      final w = await setUpWallets(blocks: 0);
+      final box = await EpicboxStandIn.start();
+      box.holdSubscriptions = true;
+      await expectLater(
+        w.alice.startListener(
+          epicboxServer: box.server,
+          startTimeout: const Duration(seconds: 2),
+        ),
+        throwsA(isA<EpicHttpException>()),
+      );
+      expect(box.count('Subscribe '), 1);
+      expect(w.alice.currentListener(), isNull);
+    },
+  );
+
   test('a refused subscription fails the start and allows a retry', () async {
     final w = await setUpWallets(blocks: 0);
     final box = await EpicboxStandIn.start();
@@ -65,12 +83,13 @@ void main() {
       EpicWalletClient.listenerStatus(aliceListener.id),
       EpicListenerStatus.running,
     );
-    // A listener says what it is once, then subscribes.
+    // ClientDetails gets its own Ok, so it must follow subscription.
+    expect(await waitUntil(() => box.count('ClientDetails ') == 2), isTrue);
     expect(box.requests, [
-      'ClientDetails 4.0.0 listener 3.0.0',
       'Subscribe $aliceKey',
       'ClientDetails 4.0.0 listener 3.0.0',
       'Subscribe $bobKey',
+      'ClientDetails 4.0.0 listener 3.0.0',
     ]);
 
     final sent = await w.alice.send(

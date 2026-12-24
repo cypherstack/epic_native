@@ -159,6 +159,7 @@ fn run(
 ) -> Result<(), EpicError> {
     let mut connection = Connection::open(server)?;
     let mut challenge: Option<String> = None;
+    let mut details_sent = false;
     let result = loop {
         if cancelled.load(Ordering::SeqCst) {
             break Ok(());
@@ -174,15 +175,24 @@ fn run(
             }
             Err(e) => break Err(e),
         };
+        // The classic protocol has no request ids. Epicmail answers both
+        // Subscribe and ClientDetails with Ok. Until we get mail or the
+        // subscription's Ok, keep Subscribe the only outstanding request.
+        if !details_sent
+            && challenge.is_some()
+            && matches!(
+                response,
+                ProtocolResponseV2::Ok | ProtocolResponseV2::Slate { .. }
+            )
+        {
+            if let Err(e) = connection.client_details() {
+                break Err(e);
+            }
+            details_sent = true;
+        }
         match response {
             ProtocolResponseV2::Challenge { str } => {
-                let step = (|| {
-                    if challenge.is_none() {
-                        connection.client_details()?;
-                    }
-                    connection.subscribe(identity, &str)
-                })();
-                if let Err(e) = step {
+                if let Err(e) = connection.subscribe(identity, &str) {
                     break Err(e);
                 }
                 // A successful write alone does not tell us whether the
@@ -250,8 +260,6 @@ fn run(
                 }
             }
             ProtocolResponseV2::Error { kind, description } => {
-                // An Ok can also acknowledge ClientDetails. A subsequent
-                // refusal must still end the listener so it can be restarted.
                 break Err(ended(format!(
                     "the Epicbox server answered {kind} {description}"
                 )));

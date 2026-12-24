@@ -275,8 +275,8 @@ impl Connection {
             .map_err(|e| http(format!("could not write to the Epicbox server: {e}")))
     }
 
-    /// Tells the server which wallet software is listening. epic-wallet
-    /// sends it once, before its first subscription.
+    /// Tells the server which wallet software is listening. The listener
+    /// sends this once, after the server accepts the first subscription.
     pub(crate) fn client_details(&mut self) -> Result<(), EpicError> {
         self.send(&ProtocolRequestV2::ClientDetails {
             wallet_version: WALLET_VERSION.to_owned(),

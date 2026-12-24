@@ -137,6 +137,9 @@ class EpicboxStandIn {
   /// Whether to reject the subscription while keeping the socket open.
   bool refuseSubscriptions = false;
 
+  /// Leave the subscription pending, even though ClientDetails gets an Ok.
+  bool holdSubscriptions = false;
+
   int get port => _http.port;
 
   /// This server, as a wallet is told about it.
@@ -185,6 +188,7 @@ class EpicboxStandIn {
               'ClientDetails ${r['wallet_version']} ${r['wallet_mode']} '
               '${r['protocol_version']}',
             );
+            _say(socket, {'type': 'Ok'});
           case 'Challenge':
             _say(socket, {'type': 'Challenge', 'str': _challenge});
           case 'Unsubscribe':
@@ -194,6 +198,7 @@ class EpicboxStandIn {
           case 'Subscribe':
             expect(r['signature'], isNotEmpty);
             requests.add('Subscribe ${r['address']}');
+            if (holdSubscriptions) break;
             if (refuseSubscriptions) {
               _say(socket, {
                 'type': 'Error',
