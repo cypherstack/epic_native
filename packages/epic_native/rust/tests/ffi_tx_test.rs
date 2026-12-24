@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::raw::c_char;
 use std::path::Path;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,32 @@ const EPIC: u64 = 100_000_000;
 /// Fee of a transaction with one input and two outputs, and with two inputs.
 const FEE: u64 = 800_000;
 const FEE_TWO_INPUTS: u64 = 700_000;
+
+// The proxy limits simultaneous operations, but even idle chains keep
+// files open. Twelve tests holding two wallets each exhausted macOS's
+// default 256 descriptors. Limit live fixtures for the whole test, including
+// waits for the HTTP and Epicbox peers.
+static FREE_SLOTS: Mutex<usize> = Mutex::new(4);
+static SLOT_RETURNED: Condvar = Condvar::new();
+
+struct ChainSlot;
+
+impl Drop for ChainSlot {
+    fn drop(&mut self) {
+        *FREE_SLOTS.lock().unwrap() += 1;
+        SLOT_RETURNED.notify_one();
+    }
+}
+
+fn test_directory() -> (tempfile::TempDir, ChainSlot) {
+    let mut free = SLOT_RETURNED
+        .wait_while(FREE_SLOTS.lock().unwrap(), |free| *free == 0)
+        .unwrap();
+    *free -= 1;
+    drop(free);
+    let slot = ChainSlot;
+    (tempfile::tempdir().unwrap(), slot)
+}
 
 fn read_result(res: EpicFfiResult) -> Result<Value, (i32, Value)> {
     let read = |p: *mut c_char| -> Option<String> {
@@ -200,7 +226,7 @@ fn key(handle: u64) -> String {
 /// receive on Bob, finalize on Alice.
 #[test]
 fn send_as_slates() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     let amount = EPIC;
 
@@ -360,7 +386,7 @@ fn send_as_slates() {
 /// was given, and no message stays none.
 #[test]
 fn an_empty_message_stays_a_message() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     balance(alice, true);
     let with = init_send(
@@ -380,7 +406,7 @@ fn an_empty_message_stays_a_message() {
 
 #[test]
 fn cancel_by_slate_id_and_by_tx_id() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     let spendable = u(&balance(alice, true)["amount_currently_spendable"]);
 
@@ -431,7 +457,7 @@ fn cancel_by_slate_id_and_by_tx_id() {
 /// the wallet has finalized it, and the caller learns it was not posted.
 #[test]
 fn a_refused_broadcast_is_reported_as_not_posted() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     let spendable = u(&balance(alice, true)["amount_currently_spendable"]);
     let s1 = init_send(alice, json!({"amount": EPIC, "min_confirms": 1})).unwrap();
@@ -569,7 +595,7 @@ fn wallet_peer(handle: u64, peer: Peer) -> (String, Arc<Mutex<Vec<String>>>) {
 /// epic-wallet's HTTP sender sends nothing then.
 #[test]
 fn send_to_an_http_address() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     balance(alice, true);
     let (url, asked) = wallet_peer(bob, Peer::Receives);
@@ -614,7 +640,7 @@ fn send_to_an_http_address() {
 /// that leaves nothing locked and nothing in the log.
 #[test]
 fn a_failed_http_send_locks_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     let before = balance(alice, true);
     let logged = txs(alice, false)["txs"].as_array().unwrap().len();
@@ -658,7 +684,7 @@ fn a_failed_http_send_locks_nothing() {
 /// the slate, so the caller can cancel the send.
 #[test]
 fn an_http_send_that_fails_after_the_answer_names_its_slate() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     let spendable = u(&balance(alice, true)["amount_currently_spendable"]);
 
@@ -949,7 +975,7 @@ fn no_listener() -> Value {
 /// listener finalizes the answer and posts the transaction.
 #[test]
 fn send_over_epicbox() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     balance(alice, true);
     let server = Epicbox::start();
@@ -1055,7 +1081,7 @@ fn send_over_epicbox() {
 /// listening, and a send needs no listener of its own.
 #[test]
 fn a_slate_waits_for_its_listener() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     balance(alice, true);
     let server = Epicbox::start();
@@ -1091,7 +1117,7 @@ fn a_slate_waits_for_its_listener() {
 /// reached does too. Neither locks anything.
 #[test]
 fn a_failed_epicbox_send_locks_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     let before = balance(alice, true);
     let logged = txs(alice, false)["txs"].as_array().unwrap().len();
@@ -1155,7 +1181,7 @@ fn a_failed_epicbox_send_locks_nothing() {
 /// says why.
 #[test]
 fn listener_on_an_unreachable_server() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 0);
     assert_eq!(call!(epic_listener_current(alice)).unwrap(), no_listener());
 
@@ -1220,7 +1246,7 @@ fn listener_on_an_unreachable_server() {
 /// deleted.
 #[test]
 fn a_listener_ends_with_its_wallet() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 0);
     let server = Epicbox::start();
     let started = server.listen(alice);
@@ -1279,7 +1305,7 @@ fn a_listener_ends_with_its_wallet() {
 /// wallet's directory is free as soon as the wallet is closed.
 #[test]
 fn a_listener_that_is_connecting_does_not_hold_its_wallet() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 0);
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = silent.local_addr().unwrap().port();
@@ -1330,7 +1356,7 @@ fn a_listener_that_is_connecting_does_not_hold_its_wallet() {
 
 #[test]
 fn argument_errors() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _slot) = test_directory();
     let (alice, bob) = alice_and_bob(tmp.path(), 5);
     let spendable = u(&balance(alice, true)["amount_currently_spendable"]);
     let some = cs("x");
