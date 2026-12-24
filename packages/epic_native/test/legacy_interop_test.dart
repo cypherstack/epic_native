@@ -217,14 +217,23 @@ void main() {
       await fund(wallet, old);
 
       // Both wallets listen on one Epicbox server.
-      final box = await EpicboxStandIn.start();
+      // A separate, local Epicbox implementation can check our wire
+      // protocol. Keep both wallets on loopback in either case.
+      final port = Platform.environment['EPIC_REGTEST_EPICBOX_PORT'];
+      final box = port == null
+          ? (await EpicboxStandIn.start()).server
+          : EpicboxServer(
+              domain: '127.0.0.1',
+              port: int.parse(port),
+              secure: false,
+            );
       final legacyConfig = LegacyEpic.epicboxConfig(
         domain: '127.0.0.1',
-        port: box.port,
+        port: box.effectivePort,
         unsecure: true,
       );
       await old.startListener(legacyConfig);
-      final listener = await wallet.startListener(epicboxServer: box.server);
+      final listener = await wallet.startListener(epicboxServer: box);
       final oldKey = (await old.address()).split('@').first;
       expect(
         await EpicWalletClient.validateAddress(
@@ -246,7 +255,7 @@ void main() {
           message: 'new over epicbox',
         ),
         address: box.addressOf(oldKey),
-        epicboxServer: box.server,
+        epicboxServer: box,
       );
       await waitFor(
         () async =>

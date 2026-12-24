@@ -22,6 +22,9 @@
 # that library. With EPIC_LEGACY_FIXTURE_OUT set as well,
 # tool/legacy_fixture.dart then writes the wallet with history of
 # test/fixtures to that directory.
+# To replace the stand-in with a separate local Epicbox server, set
+# EPIC_REGTEST_EPICBOX_PORT to its listening port. Use a private relay
+# with federation disabled and the address 127.0.0.1 on that port, no TLS.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 crate=$root/packages/epic_native/rust
