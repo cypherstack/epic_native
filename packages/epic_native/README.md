@@ -171,10 +171,11 @@ dart tool/verify_release.dart android
 The first command builds all targets on an Apple Silicon Mac with the
 pinned Xcode. Stage new Rust files first so Nix can see them, then commit
 `dnix.lock` with the source change. The second command checks one platform
-or target triple. The native workflow runs when the Rust sources, native
-configuration, package manifest or workflow change. It compares builds
-across hosts and publishes the matching release on a push to `main`.
-A manual run verifies the builds without publishing.
+or target triple. The [native workflow](https://github.com/cypherstack/epic_native/actions/workflows/native.yml)
+checks changes to the Rust sources, native configuration, package manifest
+and workflow. It compares builds across hosts and publishes the matching
+release on a push to `main` in `cypherstack/epic_native`. A manual run
+verifies the builds without publishing.
 
 Before publishing `epic_native` to pub.dev, confirm that the
 [GitHub releases](https://github.com/cypherstack/epic_native/releases)

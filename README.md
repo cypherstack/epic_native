@@ -5,8 +5,8 @@ wallets.
 
 | Package | Source | |
 |---|---|---|
-| [epic_native](https://pub.dev/packages/epic_native) | [`packages/epic_native`](packages/epic_native) | A native EPIC wallet backend. A Dart build hook uses [dnix](https://github.com/cypherstack/dnix) to bundle the Rust library as a code asset. The package includes the wallet API, models and exceptions. |
-| [epic](https://pub.dev/packages/epic) | [`packages/epic`](packages/epic) | The same wallet API as a pure Dart package with no native code, for code and test fakes that should not depend on a backend. |
+| [epic_native](https://pub.dev/packages/epic_native) | [`packages/epic_native`](https://github.com/cypherstack/epic_native/tree/main/packages/epic_native) | A native EPIC wallet backend. A Dart build hook uses [dnix](https://github.com/cypherstack/dnix) to bundle the Rust library as a code asset. The package includes the wallet API, models and exceptions. |
+| [epic](https://pub.dev/packages/epic) | [`packages/epic`](https://github.com/cypherstack/epic_dart/tree/main/packages/epic) | The same wallet API as a pure Dart package with no native code, for code and test fakes that should not depend on a backend. |
 
 An application that uses EPIC wallets depends on `epic_native` alone.
 
@@ -33,7 +33,7 @@ opens them.
 
 The workspace sets `test_utils: true` to build the test chain with Cargo.
 For the Cargo and dnix build modes and instructions for updating release hashes,
-see [the native package](packages/epic_native/README.md#build-options).
+see [the native package](https://github.com/cypherstack/epic_native/tree/main/packages/epic_native#build-options).
 
 To check the exports of existing dnix binaries, put LLVM's `llvm-nm` and
 `llvm-readobj` on `PATH` and run from the repository root.

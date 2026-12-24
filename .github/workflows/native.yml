@@ -27,6 +27,8 @@ concurrency:
 
 jobs:
   native:
+    # Both repositories carry the workspace. Only epic_native publishes binaries.
+    if: github.event_name != 'push' || github.repository == 'cypherstack/epic_native'
     uses: cypherstack/dnix/.github/workflows/native.yml@c716efca2ec9c89ee5fdaa5e2a4fc7fc708e9f27
     with:
       package-dir: packages/epic_native
