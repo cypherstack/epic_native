@@ -8,6 +8,15 @@
 //! thread. Test wallets use `LocalWalletClient` through the same
 //! `FfiNodeClient` enum, session registry and entry points as real wallets.
 //!
+//! A chain is open while a wallet on it is. When the last one closes, the
+//! proxy thread ends and the chain's store and files are closed; the next
+//! wallet on that `chain_dir` opens the chain again from what is on disk.
+//! A chain keeps some fourteen files open, and a test process makes a
+//! chain per test, so chains that stayed open ran a whole suite past the
+//! 256 descriptors macOS allows a process by default.
+//!
+//! At most `CHAIN_WORK_PERMITS` chains work at once: see `chain_work`.
+//!
 //! Network: epic_core keeps one chain type per process and the chain
 //! validates blocks under it, so a test wallet is always an
 //! AutomatedTesting wallet and, like any wallet, holds the process on its
@@ -28,13 +37,16 @@
 //! bounded by `PROXY_WAIT` and ends in an Internal error that names these
 //! rules.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::ops::Deref;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,6 +82,17 @@ type Proxy = WalletProxy<'static, WalletLc, FfiNodeClient, ExtKeychain>;
 /// mine a block, but finite, so a broken test fails instead of hanging.
 const PROXY_WAIT: Duration = Duration::from_secs(120);
 
+/// Longest the release of a chain waits for its proxy thread to end. A
+/// thread that has not ended by then is left with its chain, as every
+/// chain was before chains were released.
+const RELEASE_WAIT: Duration = Duration::from_secs(10);
+
+/// Longest one wake-up request waits while a chain is released.
+const RELEASE_WAKE_WAIT: Duration = Duration::from_secs(2);
+
+/// How many chains work at once in this process: see `chain_work`.
+const CHAIN_WORK_PERMITS: usize = 4;
+
 /// The harness rules (see the module comment) whose violation leaves a
 /// request unanswered, named in the timeout errors.
 const HARNESS_RULES: &str = "it probably broke a test harness rule: register every test \
@@ -81,7 +104,7 @@ const HARNESS_RULES: &str = "it probably broke a test harness rule: register eve
 /// timeout can say what went wrong on the proxy thread.
 type LastProxyFailure = Arc<Mutex<Option<String>>>;
 
-fn proxy_timeout(what: &str, last_failure: &LastProxyFailure) -> String {
+fn proxy_timeout(what: &str, wait: Duration, last_failure: &LastProxyFailure) -> String {
     let last = last_failure
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -89,7 +112,7 @@ fn proxy_timeout(what: &str, last_failure: &LastProxyFailure) -> String {
     let last = last.map_or_else(String::new, |e| format!(". Last proxy failure: {e}"));
     format!(
         "test proxy thread {what} within {} s; {HARNESS_RULES}{last}",
-        PROXY_WAIT.as_secs()
+        wait.as_secs()
     )
 }
 
@@ -114,6 +137,72 @@ enum ProxyCommand {
     },
 }
 
+struct ChainWorkPermits {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+static CHAIN_WORK: ChainWorkPermits = ChainWorkPermits {
+    free: Mutex::new(CHAIN_WORK_PERMITS),
+    freed: Condvar::new(),
+};
+
+thread_local! {
+    /// Set while this thread holds a permit, and for good on a proxy
+    /// thread, whose work is counted by the caller it answers.
+    static HOLDS_CHAIN_WORK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A permit for work on a chain, given back when dropped.
+struct ChainWork {
+    counted: bool,
+    /// Given back on the thread that took it.
+    _not_send: PhantomData<*const ()>,
+}
+
+/// Waits for a permit to work on a chain: to open one, mine on one or ask
+/// one something. The node store of Epic keeps its locks in System V
+/// semaphores on macOS, each taken with an undo entry, and macOS gives a
+/// process ten of those entries (`kern.sysv.semume`). A chain at work
+/// holds up to two, and the eleventh fails with EINVAL in whatever store
+/// call needed it, so a dozen tests mining at once lost blocks there. The
+/// limit holds on every platform, so that all of them run the same path.
+/// A thread that already holds a permit is not counted twice.
+fn chain_work() -> ChainWork {
+    let counted = !HOLDS_CHAIN_WORK.get();
+    if counted {
+        let mut free = CHAIN_WORK
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while *free == 0 {
+            free = CHAIN_WORK
+                .freed
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= 1;
+        HOLDS_CHAIN_WORK.set(true);
+    }
+    ChainWork {
+        counted,
+        _not_send: PhantomData,
+    }
+}
+
+impl Drop for ChainWork {
+    fn drop(&mut self) {
+        if self.counted {
+            *CHAIN_WORK
+                .free
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) += 1;
+            CHAIN_WORK.freed.notify_one();
+            HOLDS_CHAIN_WORK.set(false);
+        }
+    }
+}
+
 /// Node client of a test wallet: `LocalWalletClient` with every reply wait
 /// bounded by `PROXY_WAIT`. `LocalWalletClient` blocks in `recv()` with no
 /// timeout, and the proxy never answers a request it failed on, so each
@@ -134,6 +223,17 @@ impl TestNodeClient {
         T: Send + 'static,
         F: FnOnce(LocalWalletClient) -> Result<T, LibwalletError> + Send + 'static,
     {
+        self.bounded_for(method, PROXY_WAIT, f)
+    }
+
+    /// `bounded` with a wait of the caller's choosing. The caller holds a
+    /// permit for the chain's work while the proxy thread does it.
+    fn bounded_for<T, F>(&self, method: &str, wait: Duration, f: F) -> Result<T, LibwalletError>
+    where
+        T: Send + 'static,
+        F: FnOnce(LocalWalletClient) -> Result<T, LibwalletError> + Send + 'static,
+    {
+        let _work = chain_work();
         let inner = self.inner.clone();
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
@@ -142,7 +242,7 @@ impl TestNodeClient {
                 let _ = tx.send(catch_unwind(AssertUnwindSafe(|| f(inner))));
             })
             .map_err(|e| LibwalletError::GenericError(format!("test client thread: {e}")))?;
-        match rx.recv_timeout(PROXY_WAIT) {
+        match rx.recv_timeout(wait) {
             Ok(Ok(res)) => res,
             // Panics in the client (it unwraps replies) reach the caller as
             // before, and ffi_guard turns them into InternalPanic.
@@ -150,6 +250,7 @@ impl TestNodeClient {
             // GenericError maps to EpicErrorCode::Internal.
             Err(_) => Err(LibwalletError::GenericError(proxy_timeout(
                 &format!("did not answer {method}"),
+                wait,
                 &self.last_failure,
             ))),
         }
@@ -271,7 +372,17 @@ pub struct TestChain {
     pub chain_dir: PathBuf,
     pub chain: Arc<Chain>,
     make_client: Box<dyn Fn(&str) -> LocalWalletClient + Send + Sync>,
-    commands: mpsc::Sender<ProxyCommand>,
+    /// Taken when the chain is released, which ends a proxy thread that is
+    /// still waiting for its first wallet.
+    commands: Mutex<Option<mpsc::Sender<ProxyCommand>>>,
+    /// The proxy thread and the sign that it has ended. Taken when the
+    /// chain is released.
+    thread: Mutex<Option<(thread::JoinHandle<()>, mpsc::Receiver<()>)>>,
+    /// Set by the proxy thread once it has a wallet and so serves requests.
+    serving: Arc<AtomicBool>,
+    /// Set when the chain is released; the proxy thread then ends instead
+    /// of serving again.
+    released: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     /// Sends the proxy a request of its own: see `add_wallet`.
     waker: LocalWalletClient,
@@ -311,22 +422,24 @@ impl TestChain {
     ) -> Result<(), EpicError> {
         let (ack, ack_rx) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(PENDING));
-        self.commands
-            .send(ProxyCommand::AddWallet {
-                client: client.inner.clone(),
-                wallet,
-                mask,
-                state: state.clone(),
-                ack,
-            })
-            .map_err(|_| EpicError::internal("test proxy thread has stopped"))?;
-        let deadline = Instant::now() + PROXY_WAIT;
-        let waker = TestNodeClient {
-            inner: self.waker.clone(),
-            last_failure: self.last_failure.clone(),
-            refuse_next_post: Arc::new(AtomicBool::new(false)),
-            refuse_next_range: Arc::new(AtomicBool::new(false)),
+        let command = ProxyCommand::AddWallet {
+            client: client.inner.clone(),
+            wallet,
+            mask,
+            state: state.clone(),
+            ack,
         };
+        let sent = self
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|commands| commands.send(command).is_ok());
+        if !sent {
+            return Err(EpicError::internal("test proxy thread has stopped"));
+        }
+        let deadline = Instant::now() + PROXY_WAIT;
+        let waker = self.waker();
         let stopped = loop {
             self.running.store(false, Ordering::SeqCst);
             // Unanswered when the proxy is broken; the wait below then
@@ -347,8 +460,117 @@ impl TestChain {
             _ if stopped => Err(EpicError::internal("test proxy thread has stopped")),
             _ => Err(EpicError::internal(proxy_timeout(
                 "did not register the wallet",
+                PROXY_WAIT,
                 &self.last_failure,
             ))),
+        }
+    }
+
+    /// The client whose requests make `WalletProxy::run` look at its stop
+    /// flag.
+    fn waker(&self) -> TestNodeClient {
+        TestNodeClient {
+            inner: self.waker.clone(),
+            last_failure: self.last_failure.clone(),
+            refuse_next_post: Arc::new(AtomicBool::new(false)),
+            refuse_next_range: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Ends the proxy thread and waits until it has, so that the proxy has
+    /// let go of the chain when this returns. A thread without a wallet
+    /// waits for a command and ends when the commands do. One that serves
+    /// is stopped as `add_wallet` stops it, with the stop flag and a
+    /// request of our own, sent again until the thread has ended.
+    fn stop_proxy(&self) {
+        let Some((thread, ended)) = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        self.released.store(true, Ordering::SeqCst);
+        drop(
+            self.commands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let deadline = Instant::now() + RELEASE_WAIT;
+        let waker = self.waker();
+        loop {
+            if self.serving.load(Ordering::SeqCst) {
+                self.running.store(false, Ordering::SeqCst);
+                // Unanswered when the proxy is broken; the deadline then
+                // ends the wait.
+                let _ =
+                    waker.bounded_for("get_chain_tip", RELEASE_WAKE_WAIT, |c| c.get_chain_tip());
+            }
+            match ended.recv_timeout(Duration::from_millis(100)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    log::warn!(
+                        "test chain {}: its proxy thread did not end, so the chain stays open",
+                        self.chain_dir.display()
+                    );
+                    return;
+                }
+            }
+        }
+        if thread.join().is_err() {
+            log::warn!(
+                "test chain {}: its proxy thread panicked",
+                self.chain_dir.display()
+            );
+        }
+    }
+}
+
+/// A chain in the registry and how many wallets, open or being opened,
+/// hold it.
+struct RegisteredChain {
+    chain: Arc<TestChain>,
+    users: usize,
+}
+
+/// A wallet's hold on its chain. Dropping the last one of a chain releases
+/// the chain: it leaves the registry, its proxy thread ends, and its store
+/// and files close. All of that happens under the registry's lock, so a
+/// wallet that asks for the same directory meanwhile waits and then opens
+/// the chain again; two stores are never open on one directory.
+pub struct ChainUse(Option<Arc<TestChain>>);
+
+impl Deref for ChainUse {
+    type Target = TestChain;
+
+    fn deref(&self) -> &TestChain {
+        self.0.as_deref().expect("held until the use is dropped")
+    }
+}
+
+impl Drop for ChainUse {
+    fn drop(&mut self) {
+        let Some(chain) = self.0.take() else {
+            return;
+        };
+        let mut chains = TEST_CHAINS.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = match chains.get_mut(&chain.chain_dir) {
+            Some(entry) if Arc::ptr_eq(&entry.chain, &chain) => {
+                entry.users -= 1;
+                entry.users == 0
+            }
+            _ => false,
+        };
+        if last {
+            let entry = chains.remove(&chain.chain_dir);
+            chain.stop_proxy();
+            // The registry's reference and ours are the last two; the
+            // chain closes here, before the lock is given up.
+            drop(entry);
+            drop(chain);
         }
     }
 }
@@ -368,7 +590,7 @@ fn close_unregistered(wallet: &WalletInstance) {
     }
 }
 
-static TEST_CHAINS: LazyLock<Mutex<HashMap<PathBuf, Arc<TestChain>>>> =
+static TEST_CHAINS: LazyLock<Mutex<HashMap<PathBuf, RegisteredChain>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn proxy_thread(
@@ -376,12 +598,20 @@ fn proxy_thread(
     commands: mpsc::Receiver<ProxyCommand>,
     waker: LocalWalletClient,
     last_failure: LastProxyFailure,
+    serving: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
 ) {
+    // What this thread does for a request is counted by the caller that
+    // waits for the answer.
+    HOLDS_CHAIN_WORK.set(true);
     // `run` answers a request through the entry of the wallet that sent
     // it, and an entry needs a wallet. So the waker is entered with the
     // first wallet, and `run` is not started before there is one.
     let mut waker = Some(waker);
     loop {
+        if released.load(Ordering::SeqCst) {
+            return;
+        }
         loop {
             let command = if waker.is_some() {
                 match commands.recv() {
@@ -410,6 +640,7 @@ fn proxy_thread(
             if claimed {
                 if let Some(waker) = waker.take() {
                     proxy.add_wallet(WAKE_ID, waker.get_send_instance(), wallet.clone(), None);
+                    serving.store(true, Ordering::SeqCst);
                 }
                 let id = client.id.clone();
                 proxy.add_wallet(&id, client.get_send_instance(), wallet, mask);
@@ -436,22 +667,25 @@ fn proxy_thread(
     }
 }
 
-/// Returns the chain for `chain_dir`, creating it and its proxy thread on
-/// first use. The caller holds the network lease for AutomatedTesting.
-fn chain_for(chain_dir: &str) -> Result<Arc<TestChain>, EpicError> {
+/// Returns a hold on the chain for `chain_dir`, opening the chain and
+/// starting its proxy thread when no wallet holds it. The caller holds the
+/// network lease for AutomatedTesting.
+fn chain_for(chain_dir: &str) -> Result<ChainUse, EpicError> {
     std::fs::create_dir_all(chain_dir)?;
     let key = crate::handle::plain_path(std::fs::canonicalize(chain_dir)?);
     let mut chains = TEST_CHAINS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(c) = chains.get(&key) {
-        return Ok(c.clone());
+    if let Some(entry) = chains.get_mut(&key) {
+        entry.users += 1;
+        return Ok(ChainUse(Some(entry.chain.clone())));
     }
     let dir = key
         .to_str()
         .ok_or_else(|| EpicError::invalid_argument("chain_dir is not a valid UTF-8 path"))?;
+    let _work = chain_work();
     // No file is kept there: epic_core then mines foundation blocks from
     // the tables it embeds.
     global::set_foundation_path(format!("{dir}/foundation_floonet.json"));
-    // Mines genesis.
+    // Mines genesis, or finds the chain that is there.
     let proxy: Proxy = WalletProxy::new(dir);
     let chain = proxy.chain.clone();
     let proxy_tx = proxy.tx.clone();
@@ -461,14 +695,32 @@ fn chain_for(chain_dir: &str) -> Result<Arc<TestChain>, EpicError> {
     let (commands, commands_rx) = mpsc::channel();
     let waker = LocalWalletClient::new(WAKE_ID, proxy_tx.clone());
     let thread_waker = waker.clone();
-    thread::Builder::new()
+    let serving = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    let (thread_serving, thread_released) = (serving.clone(), released.clone());
+    let (ended, ended_rx) = mpsc::channel();
+    let thread = thread::Builder::new()
         .name("epic-test-proxy".to_owned())
-        .spawn(move || proxy_thread(proxy, commands_rx, thread_waker, thread_failure))?;
+        .spawn(move || {
+            proxy_thread(
+                proxy,
+                commands_rx,
+                thread_waker,
+                thread_failure,
+                thread_serving,
+                thread_released,
+            );
+            // The proxy, and with it its hold on the chain, is gone.
+            drop(ended);
+        })?;
     let test_chain = Arc::new(TestChain {
         chain_dir: key.clone(),
         chain,
         make_client: Box::new(move |id| LocalWalletClient::new(id, proxy_tx.clone())),
-        commands,
+        commands: Mutex::new(Some(commands)),
+        thread: Mutex::new(Some((thread, ended_rx))),
+        serving,
+        released,
         running,
         waker,
         last_failure,
@@ -476,8 +728,14 @@ fn chain_for(chain_dir: &str) -> Result<Arc<TestChain>, EpicError> {
         refuse_next_range: Arc::new(AtomicBool::new(false)),
         mine_lock: Mutex::new(()),
     });
-    chains.insert(key, test_chain.clone());
-    Ok(test_chain)
+    chains.insert(
+        key,
+        RegisteredChain {
+            chain: test_chain.clone(),
+            users: 1,
+        },
+    );
+    Ok(ChainUse(Some(test_chain)))
 }
 
 #[derive(Serialize)]
@@ -580,12 +838,13 @@ pub extern "C" fn epic_test_mine_blocks(handle: u64, count: u64) -> EpicFfiResul
         let session = get_session(handle)?;
         let test_chain = session
             .test_chain
-            .clone()
+            .as_ref()
             .ok_or_else(|| EpicError::invalid_argument("handle is not a test wallet"))?;
         let count = usize::try_from(count)
             .map_err(|_| EpicError::invalid_argument("count is too large"))?;
         let mask = session.mask();
         let height = {
+            let _work = chain_work();
             let _mining = test_chain
                 .mine_lock
                 .lock()
@@ -620,7 +879,10 @@ pub extern "C" fn epic_test_panic() -> EpicFfiResult {
 /// reaches the chain. Returns false when `handle` is not a test wallet.
 /// Plain Rust, not exported.
 pub fn refuse_next_post(handle: u64) -> bool {
-    let Some(chain) = lookup_session(handle).and_then(|s| s.test_chain.clone()) else {
+    let Some(session) = lookup_session(handle) else {
+        return false;
+    };
+    let Some(chain) = session.test_chain.as_ref() else {
         return false;
     };
     chain.refuse_next_post.store(true, Ordering::SeqCst);
@@ -631,7 +893,10 @@ pub fn refuse_next_post(handle: u64) -> bool {
 /// node error, which fails the next scan. Returns false when `handle` is not
 /// a test wallet. Plain Rust, not exported.
 pub fn refuse_next_range(handle: u64) -> bool {
-    let Some(chain) = lookup_session(handle).and_then(|s| s.test_chain.clone()) else {
+    let Some(session) = lookup_session(handle) else {
+        return false;
+    };
+    let Some(chain) = session.test_chain.as_ref() else {
         return false;
     };
     chain.refuse_next_range.store(true, Ordering::SeqCst);
@@ -665,6 +930,18 @@ pub fn foreign_api_call(
         }
         other => Err(format!("unexpected foreign API method {other}")),
     }
+}
+
+/// Whether the chain in `chain_dir` is open, which it is while a wallet on
+/// it is. Plain Rust, not exported.
+pub fn chain_is_open(chain_dir: &std::path::Path) -> bool {
+    let Ok(dir) = std::fs::canonicalize(chain_dir) else {
+        return false;
+    };
+    TEST_CHAINS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&crate::handle::plain_path(dir))
 }
 
 /// Clones a registered session's `Arc`, standing in for an in-flight call

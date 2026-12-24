@@ -16,8 +16,9 @@ import '../wallet/epic_wallet_client.dart';
 abstract final class EpicTestChain {
   /// Creates a wallet connected to the test chain in [chainDir], or opens it
   /// if `<walletDir>/wallet_data/wallet.seed` exists (the [mnemonic] is then
-  /// ignored). The chain is started on first use of a [chainDir] and shared
-  /// by every wallet created with it.
+  /// ignored). The chain is shared by every wallet created with its
+  /// [chainDir]. It is open while one of them is: it closes with the last
+  /// one, and the next wallet opens it again as it is on disk.
   ///
   /// [clientId] must be non-empty, unique per chain and not `node`. Reusing
   /// an id re-attaches that wallet. The wallet is on

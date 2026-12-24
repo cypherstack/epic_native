@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use epic_ffi::test_support::{refuse_next_range, retain_session};
+use epic_ffi::test_support::{chain_is_open, refuse_next_range, retain_session};
 use epic_ffi::*;
 use serde_json::{json, Value};
 
@@ -357,6 +357,54 @@ fn funded_wallet_on_test_chain() {
     let b = call!(epic_wallet_get_balance(alice, true, 1)).unwrap();
     assert_eq!(b["amount_currently_spendable"], spendable);
     close(alice);
+}
+
+/// A chain is open while a wallet on it is, and closes with the last one:
+/// its files are then free, and the next wallet opens the chain again as it
+/// is on disk.
+#[test]
+fn a_chain_closes_with_its_last_wallet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chain = tmp.path().join("chain");
+    assert!(!chain_is_open(&chain));
+    let alice = test_wallet(&chain, &tmp.path().join("alice"), "alice");
+    let bob = test_wallet(&chain, &tmp.path().join("bob"), "bob");
+    assert!(chain_is_open(&chain));
+    assert_eq!(call!(epic_test_mine_blocks(alice, 4)).unwrap()["height"], 4);
+
+    close(alice);
+    assert!(chain_is_open(&chain));
+    assert_eq!(
+        call!(epic_wallet_get_chain_height(bob)).unwrap()["height"],
+        4
+    );
+    close(bob);
+    assert!(!chain_is_open(&chain));
+
+    // A wallet that was never registered with the chain releases it too.
+    let e = call!(epic_test_create_wallet(
+        cs(&path_str(&chain)).as_ptr(),
+        cs(&path_str(&tmp.path().join("carol"))).as_ptr(),
+        cs("carol").as_ptr(),
+        AUTOMATED,
+        cs("abandon abandon").as_ptr(),
+        cs(PASSWORD).as_ptr(),
+    ))
+    .unwrap_err();
+    assert_eq!(e.0, INVALID_MNEMONIC);
+    assert!(!chain_is_open(&chain));
+
+    // The chain comes back as it was, more than once.
+    for height in [5, 6] {
+        let alice = test_wallet(&chain, &tmp.path().join("alice"), "alice");
+        assert!(chain_is_open(&chain));
+        assert_eq!(
+            call!(epic_test_mine_blocks(alice, 1)).unwrap()["height"],
+            height
+        );
+        close(alice);
+        assert!(!chain_is_open(&chain));
+    }
 }
 
 /// A wallet restored from its mnemonic finds its outputs by scanning the

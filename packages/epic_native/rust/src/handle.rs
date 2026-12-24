@@ -115,9 +115,10 @@ pub struct WalletSession {
     /// answer. An answer that comes back at once is then not finalized
     /// before the send it answers is recorded.
     pub(crate) epicbox_send: Mutex<()>,
-    /// In-process chain of a wallet made by `epic_test_create_wallet`.
+    /// In-process chain of a wallet made by `epic_test_create_wallet`. The
+    /// chain is released with the last wallet that holds it.
     #[cfg(feature = "test-utils")]
-    pub(crate) test_chain: Option<Arc<crate::test_support::TestChain>>,
+    pub(crate) test_chain: Option<crate::test_support::ChainUse>,
     /// Declared after everything that uses the wallet, so it is dropped
     /// after the backend has closed.
     _lease: DirLease,
