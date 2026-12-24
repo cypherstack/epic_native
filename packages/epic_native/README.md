@@ -122,6 +122,18 @@ hooks:
   The build compiles RandomX and ProgPoW, which need `cmake` and a C++
   compiler on `PATH`.
 
+On Windows a `cargo` build also needs libclang for RandomX's bindings: set
+`LIBCLANG_PATH` to the directory that holds `libclang.dll`. Visual Studio
+writes RandomX's build files about 250 characters below the application's
+directory, which is past Windows' limit of 260 while long paths are off.
+A short Cargo build directory keeps them within it. Set it in a
+`.cargo/config.toml` in or above the application:
+
+```toml
+[build]
+build-dir = "C:/cargo-build"
+```
+
 To use a mirror in `prebuilt` mode, set `mirror` under `epic_native` to a
 URL such as `https://mirror.example/epic_native/{tag}/{asset}`. dnix still
 checks the downloaded file against `dnix.lock`.
