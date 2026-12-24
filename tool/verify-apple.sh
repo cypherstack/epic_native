@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release builds of epic-ffi for the Apple targets with the host toolchain
-# (rustup and Xcode), and the symbol gate on each: 32 exported epic_
+# (rustup and Xcode), and the symbol gate on each: 31 exported epic_
 # functions and no epic_test_ ones. To verify the dnix release instead, run
 # dart tool/verify_release.dart macos or ios from packages/epic_native.
 #
@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 # iOS 10 while Xcode's clang compiles the C code (secp256k1-zkp, lmdb) for
 # the SDK's own version, and the iOS 10 runtime lacks ___chkstk_darwin.
 export IPHONEOS_DEPLOYMENT_TARGET=13.0
-export MACOSX_DEPLOYMENT_TARGET=11.0
+export MACOSX_DEPLOYMENT_TARGET=12.0
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 echo "== host"; sw_vers 2>/dev/null || true; xcodebuild -version 2>/dev/null | head -2 || true; rustc --version; cargo --version
@@ -30,7 +30,7 @@ for t in aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-appl
   std=$(nm -gU "$lib" | awk '{print $3}' | grep -c '^_epic_' || true)
   test=$(nm -gU "$lib" | awk '{print $3}' | grep -c '^_epic_test_' || true)
   echo "nm $t: $std standard, $test test symbols"
-  if [ "$std" != 32 ] || [ "$test" != 0 ]; then echo "NM_FAIL $t"; fail=1; fi
+  if [ "$std" != 31 ] || [ "$test" != 0 ]; then echo "NM_FAIL $t"; fail=1; fi
 done
 
 if [ "${FLUTTER:-0}" = 1 ] && command -v flutter >/dev/null; then

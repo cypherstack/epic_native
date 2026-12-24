@@ -90,6 +90,21 @@ external EpicFfiResult epic_mnemonic_generate(int word_count);
 @ffi.Native<EpicFfiResult Function(ffi.Pointer<ffi.Char>)>()
 external EpicFfiResult epic_mnemonic_validate(ffi.Pointer<ffi.Char> mnemonic);
 
+/// Returns the configured node's tip without opening a wallet or requesting
+/// its version. Returns {"height": u64, "hash": String}.
+@ffi.Native<
+  EpicFfiResult Function(
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint8,
+  )
+>()
+external EpicFfiResult epic_node_get_tip(
+  ffi.Pointer<ffi.Char> node_url,
+  ffi.Pointer<ffi.Char> api_secret,
+  int network,
+);
+
 /// Checks a node without a wallet: `get_version`, then `get_tip`. Returns
 /// `{"node_version", "block_header_version", "height", "hash"}`. `network`
 /// (0 mainnet, 1 floonet, 2 user testing, 3 automated testing) is checked

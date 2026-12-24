@@ -45,7 +45,7 @@ dart tool/ci.dart --dnix-symbols
 This checks every library listed in `dnix.lock` under
 `packages/epic_native/.dart_tool/dnix/` after `update_lock.dart`. To check
 a subset, pass one or more files or directories after `--dnix-symbols`.
-The command runs only the export check. Each library must export 30
+The command runs only the export check. Each library must export 31
 standard `epic_*` symbols and no `epic_test_*` symbols.
 
 ## License

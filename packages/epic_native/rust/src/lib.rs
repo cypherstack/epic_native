@@ -29,7 +29,8 @@ pub mod transaction;
 
 pub use crate::address::{epic_address_validate, epic_wallet_get_address};
 pub use crate::balance::{
-    epic_node_test_connection, epic_wallet_get_balance, epic_wallet_get_chain_height,
+    epic_node_get_tip, epic_node_test_connection, epic_wallet_get_balance,
+    epic_wallet_get_chain_height,
 };
 pub use crate::error::{
     epic_ffi_result_free, epic_string_free, EpicError, EpicErrorCode, EpicFfiResult,

@@ -31,6 +31,17 @@ final class EpicNativeBackend implements EpicWalletBackend {
   ) => EpicWalletClient.validateAddressSync(address, network);
 
   @override
+  Future<EpicChainTip> getNodeTip({
+    required String nodeUrl,
+    String? apiSecret,
+    required EpicNetwork network,
+  }) => EpicWalletClient.getNodeTip(
+    nodeUrl: nodeUrl,
+    apiSecret: apiSecret,
+    network: network,
+  );
+
+  @override
   Future<EpicNodeInfo> testNodeConnection({
     required String nodeUrl,
     String? apiSecret,

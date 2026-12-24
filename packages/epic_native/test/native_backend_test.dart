@@ -61,6 +61,13 @@ void main() {
 
   test('a node check without a wallet', () async {
     await expectLater(
+      backend.getNodeTip(
+        nodeUrl: 'http://127.0.0.1:1',
+        network: EpicNetwork.automatedTesting,
+      ),
+      throwsA(isA<EpicNodeException>()),
+    );
+    await expectLater(
       backend.testNodeConnection(
         nodeUrl: 'http://127.0.0.1:1',
         network: EpicNetwork.automatedTesting,

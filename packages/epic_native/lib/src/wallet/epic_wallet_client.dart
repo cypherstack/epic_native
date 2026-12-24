@@ -184,6 +184,30 @@ class EpicWalletClient implements EpicWalletApi, Finalizable {
         return EpicAddressValidation.fromJson(json);
       });
 
+  /// Reads the chain tip from a configured node without opening a wallet.
+  /// Requires only `get_tip`. Use [testNodeConnection] to check the version too.
+  static Future<EpicChainTip> getNodeTip({
+    required String nodeUrl,
+    String? apiSecret,
+    required EpicNetwork network,
+  }) {
+    final networkValue = network.value;
+    return Isolate.run(() {
+      return usingSecretArena((arena) {
+        final json = decodeJsonObject(
+          unwrapFfiResult(
+            bindings.epic_node_get_tip(
+              toCString(nodeUrl, arena),
+              toCStringSecretOrNull(apiSecret, arena),
+              networkValue,
+            ),
+          ),
+        );
+        return EpicChainTip.fromJson(json);
+      });
+    });
+  }
+
   /// Asks a node for its version and chain tip without a wallet.
   ///
   /// It is stateless, so no wallet's [EpicWalletConfig.networkEnabled]

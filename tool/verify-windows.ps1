@@ -1,5 +1,5 @@
 # Release build of epic-ffi for x86_64-pc-windows-msvc with the host
-# toolchain (rustup with the MSVC linker), and the export gate: 32 epic_
+# toolchain (rustup with the MSVC linker), and the export gate: 31 epic_
 # functions and no epic_test_ ones. To verify the dnix release instead, run
 # dart tool/verify_release.dart windows from packages/epic_native.
 #
@@ -37,7 +37,7 @@ else {
     $std = @($exports | Where-Object { $_ -notlike 'epic_test_*' }).Count
     $test = @($exports | Where-Object { $_ -like 'epic_test_*' }).Count
     Write-Output "exports epic_ffi.dll: $std standard, $test test symbols"
-    if ($std -ne 32 -or $test -ne 0) { Write-Output 'EXPORT_FAIL'; $fail = $true }
+    if ($std -ne 31 -or $test -ne 0) { Write-Output 'EXPORT_FAIL'; $fail = $true }
   }
 }
 

@@ -89,6 +89,27 @@ pub extern "C" fn epic_wallet_get_balance(
     }
 }
 
+/// Returns the configured node's tip without opening a wallet or requesting
+/// its version. Returns {"height": u64, "hash": String}.
+// # Safety
+// Every pointer argument must be NULL or point to a NUL-terminated string
+// that stays valid and unchanged until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn epic_node_get_tip(
+    node_url: *const c_char,
+    api_secret: *const c_char,
+    network: u8,
+) -> EpicFfiResult {
+    ffi_guard! {
+        chain_type_from_u8(network)?;
+        let url = read_str(&node_url, "node_url")?;
+        let secret = read_opt_nonempty(&api_secret, "api_secret")?;
+        let client = NodeSettings::new(url, secret, true)?.node_client()?;
+        let (height, hash) = client.get_chain_tip().map_err(node_error)?;
+        to_json(&TipOut { height, hash })
+    }
+}
+
 /// Checks a node without a wallet: `get_version`, then `get_tip`. Returns
 /// `{"node_version", "block_header_version", "height", "hash"}`. `network`
 /// (0 mainnet, 1 floonet, 2 user testing, 3 automated testing) is checked

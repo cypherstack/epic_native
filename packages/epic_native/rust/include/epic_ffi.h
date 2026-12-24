@@ -102,6 +102,14 @@ struct EpicFfiResult epic_wallet_get_balance(uint64_t handle,
                                              uint64_t min_confirms);
 
 /*
+ Returns the configured node's tip without opening a wallet or requesting
+ its version. Returns {"height": u64, "hash": String}.
+ */
+struct EpicFfiResult epic_node_get_tip(const char *node_url,
+                                       const char *api_secret,
+                                       uint8_t network);
+
+/*
  Checks a node without a wallet: `get_version`, then `get_tip`. Returns
  `{"node_version", "block_header_version", "height", "hash"}`. `network`
  (0 mainnet, 1 floonet, 2 user testing, 3 automated testing) is checked

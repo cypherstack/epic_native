@@ -1,5 +1,6 @@
 import '../errors/epic_exception.dart';
 import '../models/epic_address_validation.dart';
+import '../models/epic_chain_tip.dart';
 import '../models/epic_listener.dart';
 import '../models/epic_mnemonic_validation.dart';
 import '../models/epic_network.dart';
@@ -55,6 +56,14 @@ abstract interface class EpicWalletBackend {
     String address,
     EpicNetwork network,
   );
+
+  /// Reads the chain tip from a configured node without opening a wallet.
+  /// Requires only `get_tip`. Use [testNodeConnection] to check the version too.
+  Future<EpicChainTip> getNodeTip({
+    required String nodeUrl,
+    String? apiSecret,
+    required EpicNetwork network,
+  });
 
   /// Asks a node for its version and chain tip without a wallet.
   ///

@@ -360,7 +360,15 @@ void main() {
     expect(info.blockHeaderVersion, 2);
     expect(info.height, 100);
     expect(info.hash, 'ab' * 32);
-    expect(asked, containsAll(<String>['get_version', 'get_tip']));
+    expect(asked, ['get_version', 'get_tip']);
+
+    asked.clear();
+    final tip = await const EpicNativeBackend().getNodeTip(
+      nodeUrl: 'http://127.0.0.1:${server.port}',
+      network: EpicNetwork.mainnet,
+    );
+    expect(asked, ['get_tip']);
+    expect(tip, EpicChainTip(height: 100, hash: 'ab' * 32));
   });
 
   test('testNodeConnection reports an unreachable node', () async {
